@@ -24,6 +24,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,46 +118,41 @@ static int lego_run(const char *host, const char *email, const char *days,
     const char *delay = getenv("FLY_CERT_DELAY");
     if (!delay || !delay[0]) delay = "5s";
 
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        if (v5) {
-            execlp(lego, lego, "run",
-                   "--accept-tos",
-                   "--email", email,
-                   "--domains", host,
-                   "--http",
-                   "--http.webroot", ACME_LEGO_WEBROOT,
-                   "--http.delay", delay,
-                   "--path", LEGO_STATE_DIR,
-                   "--renew-days", days,
-                   "--no-random-sleep",
-                   (char *)NULL);
-        }
+    char *args[20];
+    size_t n = 0;
+    args[n++] = (char *)lego;
+    if (v5) args[n++] = "run";
+    args[n++] = "--accept-tos";
+    args[n++] = "--email";
+    args[n++] = (char *)email;
+    args[n++] = "--domains";
+    args[n++] = (char *)host;
+    args[n++] = "--http";
+    args[n++] = "--http.webroot";
+    args[n++] = ACME_LEGO_WEBROOT;
+    args[n++] = "--http.delay";
+    args[n++] = (char *)delay;
+    args[n++] = "--path";
+    args[n++] = LEGO_STATE_DIR;
+    if (v5) {
+        args[n++] = "--renew-days";
+        args[n++] = (char *)days;
+        args[n++] = "--no-random-sleep";
+    } else {
+        args[n++] = (char *)command;
         if (strcmp(command, "renew") == 0) {
-            execlp(lego, lego,
-                   "--accept-tos",
-                   "--email", email,
-                   "--domains", host,
-                   "--http",
-                   "--http.webroot", ACME_LEGO_WEBROOT,
-                   "--http.delay", delay,
-                   "--path", LEGO_STATE_DIR,
-                   command,
-                   "--days", days,
-                   (char *)NULL);
+            args[n++] = "--days";
+            args[n++] = (char *)days;
         }
-        execlp(lego, lego,
-               "--accept-tos",
-               "--email", email,
-               "--domains", host,
-               "--http",
-               "--http.webroot", ACME_LEGO_WEBROOT,
-               "--http.delay", delay,
-               "--path", LEGO_STATE_DIR,
-               command,
-               (char *)NULL);
-        _exit(127);
+    }
+    args[n] = NULL;
+
+    extern char **environ;
+    pid_t pid = -1;
+    int spawn_error = posix_spawnp(&pid, lego, NULL, NULL, args, environ);
+    if (spawn_error != 0) {
+        errno = spawn_error;
+        return -1;
     }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
