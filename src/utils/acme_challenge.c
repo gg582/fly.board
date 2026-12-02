@@ -198,7 +198,6 @@ void handler_flywire_acme_challenge(cwist_http_request *req, cwist_http_response
     cJSON *response = cJSON_GetObjectItem(doc, "response");
     bool ok = cJSON_IsString(token) && cJSON_IsString(response) &&
               acme_write_file(token->valuestring, response->valuestring);
-    if (ok) acme_seen_mark(token->valuestring);
     cJSON_Delete(doc);
     res->status_code = ok ? CWIST_HTTP_OK : CWIST_HTTP_BAD_REQUEST;
     cwist_http_header_add(&res->headers, "Content-Type", "application/json");
