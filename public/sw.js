@@ -86,6 +86,97 @@ function waitForSession(rawUrl, timeoutMs) {
     });
 }
 
+function wakeTasfaStreamReaders(entry) {
+    var readers = entry.readers.slice();
+    entry.readers.length = 0;
+    readers.forEach(function(read) { read(); });
+}
+
+function tasfaStreamResponse(request, entry) {
+    var headers = new Headers();
+    headers.set('Content-Type', entry.headers.contentType || 'application/octet-stream');
+    headers.set('Cache-Control', 'no-store');
+    var totalLength = entry.totalLength;
+    var start = 0;
+    var end = totalLength > 0 ? totalLength - 1 : Number.MAX_SAFE_INTEGER;
+    var status = 200;
+    var rangeHeader = request.headers.get('Range');
+    var matched = false;
+
+    if (rangeHeader && totalLength > 0) {
+        var match = rangeHeader.trim().match(/^bytes=(\d+)-(\d+)?$/);
+        if (match) {
+            start = parseInt(match[1], 10);
+            end = match[2] ? Math.min(parseInt(match[2], 10), totalLength - 1) : totalLength - 1;
+            matched = true;
+        } else {
+            var suffixMatch = rangeHeader.trim().match(/^bytes=-(\d+)$/);
+            if (suffixMatch) {
+                var suffixLength = parseInt(suffixMatch[1], 10);
+                if (suffixLength <= 0) {
+                    return new Response('', { status: 416, headers: { 'Content-Range': 'bytes */' + totalLength } });
+                }
+                start = Math.max(0, totalLength - suffixLength);
+                matched = true;
+            }
+        }
+        if (matched) {
+            if (start >= totalLength || end < start) {
+                return new Response('', { status: 416, headers: { 'Content-Range': 'bytes */' + totalLength } });
+            }
+            status = 206;
+            headers.set('Content-Range', 'bytes ' + start + '-' + end + '/' + totalLength);
+        }
+    }
+    if (totalLength > 0) {
+        headers.set('Content-Length', String(end - start + 1));
+        headers.set('Accept-Ranges', 'bytes');
+    }
+
+    var position = start;
+    var chunkIndex = 0;
+    var cancelled = false;
+    var stream = new ReadableStream({
+        async pull(controller) {
+            while (!cancelled) {
+                if (position > end) {
+                    controller.close();
+                    return;
+                }
+                while (chunkIndex < entry.chunks.length && position >= entry.chunks[chunkIndex].end) {
+                    chunkIndex++;
+                }
+                var chunk = entry.chunks[chunkIndex];
+                if (chunk && position >= chunk.start && position < chunk.end) {
+                    var amount = Math.min(chunk.end - position, end - position + 1);
+                    var offset = position - chunk.start;
+                    controller.enqueue(chunk.bytes.subarray(offset, offset + amount));
+                    position += amount;
+                    return;
+                }
+                if (entry.failed) {
+                    controller.error(new Error('TASFA media transfer failed'));
+                    return;
+                }
+                if (entry.closed) {
+                    if (totalLength > 0 && position <= end) {
+                        controller.error(new Error('TASFA stream ended before the requested range'));
+                    } else {
+                        controller.close();
+                    }
+                    return;
+                }
+                await new Promise(function(resolve) { entry.readers.push(resolve); });
+            }
+        },
+        cancel: function() {
+            cancelled = true;
+            wakeTasfaStreamReaders(entry);
+        }
+    });
+    return new Response(stream, { status: status, headers: headers });
+}
+
 self.addEventListener('message', function(event) {
     if (!event.data) return;
 
@@ -104,42 +195,47 @@ self.addEventListener('message', function(event) {
             ultraFastConnection: !!event.data.ultraFastConnection
         });
     } else if (event.data.type === 'TASFA_STREAM_OPEN') {
-        /* Client opens a progressive video stream. Create a ReadableStream
-           that will be consumed by the browser's media element. */
         var streamId = event.data.streamId;
-        var streamController = null;
-        var stream = new ReadableStream({
-            start: function(controller) {
-                streamController = controller;
-            }
-        });
+        var streamHeaders = event.data.headers || {};
         tasfaStreams[streamId] = {
-            controller: streamController,
-            stream: stream,
-            headers: event.data.headers || {}
+            chunks: [],
+            bufferedLength: 0,
+            totalLength: Number(streamHeaders.contentLength || 0),
+            closed: false,
+            failed: false,
+            readers: [],
+            headers: streamHeaders
         };
         if (event.ports && event.ports[0]) {
             event.ports[0].postMessage({ type: 'TASFA_STREAM_READY', streamId: streamId });
         }
     } else if (event.data.type === 'TASFA_STREAM_CHUNK') {
-        /* Push a decrypted chunk into the progressive stream. */
         var entry = tasfaStreams[event.data.streamId];
-        if (entry && entry.controller) {
+        if (entry) {
             var chunk = event.data.chunk;
+            var bytes = null;
             if (chunk instanceof ArrayBuffer) {
-                entry.controller.enqueue(new Uint8Array(chunk));
+                bytes = new Uint8Array(chunk);
             } else if (ArrayBuffer.isView(chunk)) {
-                entry.controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+                bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+            }
+            if (bytes) {
+                entry.chunks.push({
+                    bytes: bytes,
+                    start: entry.bufferedLength,
+                    end: entry.bufferedLength + bytes.byteLength
+                });
+                entry.bufferedLength += bytes.byteLength;
+                wakeTasfaStreamReaders(entry);
             }
         }
     } else if (event.data.type === 'TASFA_STREAM_CLOSE') {
-        /* Close the progressive stream when all chunks have been fed. */
         var entry = tasfaStreams[event.data.streamId];
-        if (entry && entry.controller) {
-            try { entry.controller.close(); } catch (e) {}
+        if (entry) {
+            entry.closed = true;
+            entry.failed = event.data.failed === true;
+            wakeTasfaStreamReaders(entry);
         }
-        /* Delay deletion so that any late range/re-buffer requests from the
-           media element do not immediately hit "Stream not found". */
         var closeStreamId = event.data.streamId;
         setTimeout(function() {
             delete tasfaStreams[closeStreamId];
@@ -498,44 +594,24 @@ self.addEventListener('fetch', function(event) {
         var streamId = pathParts[pathParts.length - 1];
         var entry = tasfaStreams[streamId];
         if (entry) {
-            var headers = new Headers();
-            headers.set('Content-Type', entry.headers.contentType || 'application/octet-stream');
-            var totalLength = Number(entry.headers.contentLength || 0);
-            var rangeHeader = event.request.headers.get('Range');
-            var status = 200;
-
-            if (rangeHeader && totalLength > 0) {
-                var match = rangeHeader.trim().match(/^bytes=(\d+)-(\d+)?$/);
-                if (match) {
-                    var start = parseInt(match[1], 10);
-                    if (start === 0) {
-                        /* First-byte range request: serve as 206 so the player
-                           knows range requests are honoured for this URL. */
-                        status = 206;
-                        headers.set('Content-Range', 'bytes 0-' + (totalLength - 1) + '/' + totalLength);
-                        headers.set('Content-Length', entry.headers.contentLength);
-                        headers.set('Accept-Ranges', 'bytes');
-                    }
-                    /* start > 0 is not supported by a sequential stream.
-                       Fall back to 200 with no Content-Length so Firefox does
-                       not see a promised length mismatch. */
-                }
-                /* Suffix or multi-range: same no-length fallback. */
-            } else if (totalLength > 0) {
-                headers.set('Content-Length', entry.headers.contentLength);
-            }
-
-            event.respondWith(new Response(entry.stream, {
-                status: status,
-                headers: headers
-            }));
+            event.respondWith(tasfaStreamResponse(event.request, entry));
         } else {
-            event.respondWith(new Response('', {
-                status: 204,
-                headers: {
-                    'Cache-Control': 'no-store'
-                }
-            }));
+            event.respondWith(
+                caches.open(TASFA_MEDIA_CACHE).then(function(cache) {
+                    return cache.match(event.request);
+                }).then(function(response) {
+                    if (response) return handleRangeRequest(event.request, response);
+                    return new Response('', {
+                        status: 204,
+                        headers: { 'Cache-Control': 'no-store' }
+                    });
+                }).catch(function() {
+                    return new Response('', {
+                        status: 204,
+                        headers: { 'Cache-Control': 'no-store' }
+                    });
+                })
+            );
         }
         return;
     }

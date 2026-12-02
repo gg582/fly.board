@@ -1307,13 +1307,14 @@
     }
 
     /**
-     * Closes the Service Worker stream once every chunk has been fed.
+     * Marks the Service Worker stream complete, or failed after a transfer error.
      */
-    function closeTasfaStream(streamId) {
+    function closeTasfaStream(streamId, failed) {
         if (!navigator.serviceWorker || !navigator.serviceWorker.controller) return;
         navigator.serviceWorker.controller.postMessage({
             type: 'TASFA_STREAM_CLOSE',
-            streamId: streamId
+            streamId: streamId,
+            failed: failed === true
         });
     }
 
@@ -1503,7 +1504,7 @@
         await feeder;
 
         if (streamError) {
-            closeTasfaStream(streamInfo.streamId);
+            closeTasfaStream(streamInfo.streamId, true);
             throw streamError;
         }
         if (!readyFired && onReady) {
@@ -1511,11 +1512,23 @@
             onReady(streamInfo.streamUrl);
         }
 
+        var completedBlob = new Blob(parts, { type: session.mimeType });
+        if (window.caches) {
+            try {
+                var completedCache = await caches.open(TASFA_MEDIA_CACHE);
+                await completedCache.put(streamInfo.streamUrl, new Response(completedBlob, {
+                    headers: {
+                        'Content-Type': session.mimeType || 'application/octet-stream',
+                        'Cache-Control': 'no-store'
+                    }
+                }));
+            } catch (e) {}
+        }
         closeTasfaStream(streamInfo.streamId);
         await notifyDownloadComplete(session.sessionId, session.sessionToken);
         if (onProgress) onProgress(100);
 
-        return new Blob(parts, { type: session.mimeType });
+        return completedBlob;
     }
 
     function triggerDownload(baseUrl, fallbackWebpUrl) {
