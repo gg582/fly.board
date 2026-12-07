@@ -422,7 +422,8 @@ static int autoupdate_cwist(const autoupdate_config *cfg, bool *changed) {
     }
     char outdated[OUTPUT_SIZE];
     char *check[] = {"outdated", "--formula", "c4punks/cwist/cwist", NULL};
-    if (autoupdate_brew_command(cfg, check, outdated, sizeof(outdated)) != 0) {
+    int check_rc = autoupdate_brew_command(cfg, check, outdated, sizeof(outdated));
+    if ((check_rc != 0 && check_rc != 1) || (check_rc == 1 && !outdated[0])) {
         autoupdate_log("cannot check the Homebrew CWIST version");
         return -1;
     }

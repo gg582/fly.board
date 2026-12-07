@@ -18,7 +18,7 @@ cat > "$BIN/brew" <<'EOF'
 printf 'brew %s\n' "$*" >> "$MOCK_ROOT/commands.log"
 case "$1" in
     --prefix) printf '%s/homebrew\n' "$MOCK_ROOT" ;;
-    outdated) if [ -f "$MOCK_ROOT/brew-outdated" ]; then printf 'cwist (4.4.3) < 4.4.4\n'; fi ;;
+    outdated) if [ -f "$MOCK_ROOT/brew-outdated" ]; then printf 'cwist (4.4.3) < 4.4.4\n'; exit 1; fi ;;
     list) printf 'cwist 4.4.4\n' ;;
 esac
 EOF
