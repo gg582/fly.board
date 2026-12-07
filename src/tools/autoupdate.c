@@ -568,7 +568,11 @@ int main(int argc, char **argv) {
                     char daemon[PATH_MAX];
                     if (autoupdate_path(daemon, sizeof(daemon), cfg.root, "fly-autoupdate") == 0) {
                         char *next_argv[] = {daemon, NULL};
+                        autoupdate_log("restarting with the updated updater");
+                        close(lock_fd);
                         execv(daemon, next_argv);
+                        autoupdate_log("cannot restart the updater: %s", strerror(errno));
+                        return 1;
                     }
                 }
             } else if (release_changed) {

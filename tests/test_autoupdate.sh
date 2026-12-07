@@ -2,6 +2,7 @@
 set -eu
 
 DAEMON=$(realpath "$1")
+export DAEMON
 TMP=$(mktemp -d /tmp/flyboard-autoupdate-integration.XXXXXX)
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then cat "$TMP/daemon.log" "$TMP/commands.log" >&2 2>/dev/null || true; fi; rm -rf "$TMP"' EXIT HUP INT TERM
 BIN="$TMP/bin"
@@ -39,7 +40,9 @@ for arg in "$@"; do
             chmod +x fly_board.new
             ;;
         fly-autoupdate.new)
-            printf 'new-autoupdate\n' > fly-autoupdate.new
+            if [ "${SELF_EXEC_TEST:-0}" = 1 ]; then cp "$DAEMON" fly-autoupdate.new
+            else printf 'new-autoupdate\n' > fly-autoupdate.new
+            fi
             chmod +x fly-autoupdate.new
             ;;
     esac
@@ -158,5 +161,34 @@ run_daemon
 grep -q '^local-edit$' "$NODE/tracked.txt"
 ! grep -q '^make ' "$TMP/commands.log"
 printf 'PASS: tracked local changes block updates without data loss\n'
+
+git -C "$NODE" restore tracked.txt
+cd "$WORK"
+printf 'version-five\n' > tracked.txt
+git add tracked.txt
+git commit -q -m 'fifth release'
+git tag v0.0.5
+git push -q origin main
+git push -q origin v0.0.5
+printf '{"tag_name":"v0.0.5","draft":false,"prerelease":false}\n' > "$RELEASE_JSON"
+: > "$TMP/commands.log"
+set +e
+PATH="$BIN:/usr/bin:/bin" \
+FLY_AUTOUPDATE_ROOT="$NODE" \
+FLY_AUTOUPDATE_SERVICE=flyboard-test.service \
+FLY_AUTOUPDATE_BREW="$BIN/brew" \
+FLY_AUTOUPDATE_BREW_USER= \
+FLY_AUTOUPDATE_RELEASE_URL="file://$RELEASE_JSON" \
+FLY_AUTOUPDATE_HEALTH_URL= \
+SELF_EXEC_TEST=1 \
+timeout 8 "$DAEMON" >> "$TMP/daemon.log" 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]
+! grep -q 'another updater is running' "$TMP/daemon.log"
+grep -q 'restarting with the updated updater' "$TMP/daemon.log"
+grep -q '^last=v0.0.5$' "$NODE/data/.autoupdate.state"
+[ "$(git -C "$NODE" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
+printf 'PASS: updater re-exec releases its singleton lock\n'
 
 printf 'autoupdate integration tests passed\n'
