@@ -1,6 +1,14 @@
 *.o
 *.d
 fly_board
+fly_board.new
+fly_board.prev
+fly_board.rollback
+fly-autoupdate
+fly-autoupdate.new
+fly-autoupdate.prev
+fly-autoupdate.rollback
+data/.autoupdate.*
 data/blog.db
 data/board_tree.db
 data/comments.db

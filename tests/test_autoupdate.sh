@@ -1,0 +1,162 @@
+#!/bin/sh
+set -eu
+
+DAEMON=$(realpath "$1")
+TMP=$(mktemp -d /tmp/flyboard-autoupdate-integration.XXXXXX)
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then cat "$TMP/daemon.log" "$TMP/commands.log" >&2 2>/dev/null || true; fi; rm -rf "$TMP"' EXIT HUP INT TERM
+BIN="$TMP/bin"
+REMOTE="$TMP/remote.git"
+WORK="$TMP/work"
+NODE="$TMP/node"
+RELEASE_JSON="$TMP/release.json"
+MOCK_ROOT="$TMP"
+export MOCK_ROOT
+mkdir -p "$BIN"
+
+cat > "$BIN/brew" <<'EOF'
+#!/bin/sh
+printf 'brew %s\n' "$*" >> "$MOCK_ROOT/commands.log"
+case "$1" in
+    --prefix) printf '%s/homebrew\n' "$MOCK_ROOT" ;;
+    outdated) if [ -f "$MOCK_ROOT/brew-outdated" ]; then printf 'cwist (4.4.3) < 4.4.4\n'; fi ;;
+    list) printf 'cwist 4.4.4\n' ;;
+esac
+EOF
+cat > "$BIN/systemctl" <<'EOF'
+#!/bin/sh
+printf 'systemctl %s\n' "$*" >> "$MOCK_ROOT/commands.log"
+EOF
+cat > "$BIN/make" <<'EOF'
+#!/bin/sh
+printf 'make %s\n' "$*" >> "$MOCK_ROOT/commands.log"
+for arg in "$@"; do
+    case "$arg" in
+        CWIST_PREFIX=*)
+            [ "$arg" = "CWIST_PREFIX=$MOCK_ROOT/homebrew/opt/cwist" ] || exit 9
+            ;;
+        fly_board.new)
+            printf 'new-flyboard\n' > fly_board.new
+            chmod +x fly_board.new
+            ;;
+        fly-autoupdate.new)
+            printf 'new-autoupdate\n' > fly-autoupdate.new
+            chmod +x fly-autoupdate.new
+            ;;
+    esac
+done
+EOF
+cat > "$BIN/runuser" <<'EOF'
+#!/bin/sh
+printf 'runuser %s\n' "$*" >> "$MOCK_ROOT/commands.log"
+[ "$1" = '-u' ] && [ "$3" = '--' ] && [ "$4" = 'env' ] || exit 9
+shift 4
+exec /usr/bin/env "$@"
+EOF
+chmod +x "$BIN/brew" "$BIN/systemctl" "$BIN/make" "$BIN/runuser"
+
+git init -q --bare "$REMOTE"
+git init -q -b main "$WORK"
+cd "$WORK"
+git config user.name 'Autoupdate Test'
+git config user.email 'autoupdate@example.invalid'
+printf '/fly_board\n/fly-autoupdate\n/fly_board.prev\n/fly-autoupdate.prev\n/data/\n' > .gitignore
+printf 'version-one\n' > tracked.txt
+printf 'upstream-theme\n' > blog.settings
+git add .gitignore tracked.txt blog.settings
+git commit -q -m 'initial release'
+git tag v0.0.1
+git remote add origin "$REMOTE"
+git push -q -u origin main
+git push -q origin v0.0.1
+
+git clone -q --branch main "$REMOTE" "$NODE"
+cd "$NODE"
+git config user.name 'Autoupdate Test'
+git config user.email 'autoupdate@example.invalid'
+mkdir -p data
+printf 'old-flyboard\n' > fly_board
+printf 'old-autoupdate\n' > fly-autoupdate
+chmod +x fly_board fly-autoupdate
+printf 'last=v0.0.1\nfailed=\n' > data/.autoupdate.state
+
+run_daemon() {
+    PATH="$BIN:/usr/bin:/bin" \
+    FLY_AUTOUPDATE_ROOT="$NODE" \
+    FLY_AUTOUPDATE_SERVICE=flyboard-test.service \
+    FLY_AUTOUPDATE_BREW="$BIN/brew" \
+    FLY_AUTOUPDATE_BREW_USER="${BREW_USER:-}" \
+    FLY_AUTOUPDATE_BREW_HOME="$TMP/brew-home" \
+    FLY_AUTOUPDATE_RELEASE_URL="file://$RELEASE_JSON" \
+    FLY_AUTOUPDATE_HEALTH_URL= \
+    "$DAEMON" --once >> "$TMP/daemon.log" 2>&1
+}
+
+cd "$WORK"
+printf 'version-two\n' > tracked.txt
+git add tracked.txt
+git commit -q -m 'second release'
+git tag v0.0.2
+git push -q origin main
+git push -q origin v0.0.2
+printf '{"tag_name":"v0.0.2","draft":false,"prerelease":false}\n' > "$RELEASE_JSON"
+: > "$TMP/commands.log"
+run_daemon
+[ "$(git -C "$NODE" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
+[ "$(cat "$NODE/tracked.txt")" = 'version-two' ]
+[ "$(cat "$NODE/fly_board")" = 'new-flyboard' ]
+[ "$(cat "$NODE/fly_board.prev")" = 'old-flyboard' ]
+[ "$(cat "$NODE/fly-autoupdate")" = 'new-autoupdate' ]
+grep -q '^last=v0.0.2$' "$NODE/data/.autoupdate.state"
+grep -q '^make ' "$TMP/commands.log"
+printf 'PASS: published release fast-forwards and replaces binaries\n'
+
+: > "$TMP/commands.log"
+run_daemon
+! grep -q '^make ' "$TMP/commands.log"
+printf 'PASS: unchanged release does not rebuild\n'
+
+printf 'local-theme\n' > "$NODE/blog.settings"
+cd "$WORK"
+printf 'version-three\n' > tracked.txt
+git add tracked.txt
+git commit -q -m 'third release'
+git tag v0.0.3
+git push -q origin main
+git push -q origin v0.0.3
+printf '{"tag_name":"v0.0.3","draft":false,"prerelease":false}\n' > "$RELEASE_JSON"
+: > "$TMP/commands.log"
+run_daemon
+[ "$(git -C "$NODE" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
+[ "$(cat "$NODE/blog.settings")" = 'local-theme' ]
+grep -q '^make ' "$TMP/commands.log"
+printf 'PASS: instance settings survive a release update\n'
+
+touch "$TMP/brew-outdated"
+: > "$TMP/commands.log"
+BREW_USER=brewtest run_daemon
+grep -q '^runuser -u brewtest -- env ' "$TMP/commands.log"
+grep -q 'brew upgrade c4punks/cwist/cwist' "$TMP/commands.log"
+grep -q '^make ' "$TMP/commands.log"
+! grep -q 'fly-autoupdate.new' "$TMP/commands.log"
+[ "$(git -C "$NODE" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
+printf 'PASS: Homebrew CWIST update rebuilds without a fly.board release\n'
+rm "$TMP/brew-outdated"
+
+cd "$WORK"
+printf 'version-four\n' > tracked.txt
+git add tracked.txt
+git commit -q -m 'fourth release'
+git tag v0.0.4
+git push -q origin main
+git push -q origin v0.0.4
+printf '{"tag_name":"v0.0.4","draft":false,"prerelease":false}\n' > "$RELEASE_JSON"
+printf 'local-edit\n' >> "$NODE/tracked.txt"
+before=$(git -C "$NODE" rev-parse HEAD)
+: > "$TMP/commands.log"
+run_daemon
+[ "$(git -C "$NODE" rev-parse HEAD)" = "$before" ]
+grep -q '^local-edit$' "$NODE/tracked.txt"
+! grep -q '^make ' "$TMP/commands.log"
+printf 'PASS: tracked local changes block updates without data loss\n'
+
+printf 'autoupdate integration tests passed\n'

@@ -1,0 +1,21 @@
+[Unit]
+Description=fly.board release and CWIST Homebrew auto-updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=FLY_AUTOUPDATE_ROOT=/root/fly.board
+Environment=FLY_AUTOUPDATE_SERVICE=flyboard.service
+Environment=FLY_AUTOUPDATE_BREW=/home/linuxbrew/.linuxbrew/bin/brew
+Environment=FLY_AUTOUPDATE_BREW_USER=yjlee
+Environment=FLY_AUTOUPDATE_BREW_HOME=/home/yjlee
+Environment=FLY_AUTOUPDATE_HEALTH_URL=https://127.0.0.1/
+Environment=FLY_AUTOUPDATE_INTERVAL=300
+Environment=HOME=/root
+ExecStart=/root/fly.board/fly-autoupdate
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

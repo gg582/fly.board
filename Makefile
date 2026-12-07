@@ -266,9 +266,17 @@ OBJS := $(SRCS:.c=.o)
 
 TARGET := fly_board
 
-.PHONY: all clean distclean deps prepare_assets check-render check-multipart test
+.PHONY: all clean distclean deps prepare_assets check-render check-multipart test autoupdate check-autoupdate
 
-all: deps $(TARGET) mail-tools
+all: deps $(TARGET) mail-tools autoupdate
+
+autoupdate: fly-autoupdate
+
+fly-autoupdate: src/tools/autoupdate.c
+	$(CC) -std=c17 -O2 -Wall -Wextra -o $@ $<
+
+fly-autoupdate.new: src/tools/autoupdate.c
+	$(CC) -std=c17 -O2 -Wall -Wextra -o $@ $<
 
 deps: $(MD4C_LIB) $(LIBMAGIC_A) prepare_assets
 
@@ -625,11 +633,18 @@ check-acme-cluster: $(TARGET)
 	./tools/acme_cluster_smoke_test.sh
 	./tools/cert_renewal_args_test.sh
 
-test: check-utils check-tasfa-compression check-tasfa-endpoint check-render check-multipart check-tasfa-finalize check-flywire-profile check-file-attachment-security check-local-admin check-community check-audit check-traffic-guard check-notifications check-sqlite-partition-poc check-privacy-rights check-realtime check-realtime-http check-realtime-nats check-acme-cluster $(TARGET)
+tests/test_autoupdate: tests/test_autoupdate.c src/tools/autoupdate.c
+	$(CC) -std=c17 -O2 -Wall -Wextra -Wno-unused-function -o $@ tests/test_autoupdate.c
+
+check-autoupdate: fly-autoupdate tests/test_autoupdate
+	./tests/test_autoupdate
+	sh tests/test_autoupdate.sh ./fly-autoupdate
+
+test: check-utils check-tasfa-compression check-tasfa-endpoint check-render check-multipart check-tasfa-finalize check-flywire-profile check-file-attachment-security check-local-admin check-community check-audit check-traffic-guard check-notifications check-sqlite-partition-poc check-privacy-rights check-realtime check-realtime-http check-realtime-nats check-acme-cluster check-autoupdate $(TARGET)
 	./tools/smoke_test.sh
 
 clean:
-	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET) $(MAIL_TOOLS) $(RENDER_TESTS) $(MP_TESTS) tests/render_file tests/test_leak_loop tests/test_tasfa_finalize_cache tests/test_flywire_profile tests/test_file_attachment_security tests/test_local_admin tests/test_utils_traffic_guard tests/test_privacy_rights tests/test_realtime tests/test_realtime_nats tests/test_config $(UTIL_TESTS) $(NOTIFICATION_TESTS) tools/connhold
+	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET) $(MAIL_TOOLS) $(RENDER_TESTS) $(MP_TESTS) tests/render_file tests/test_leak_loop tests/test_tasfa_finalize_cache tests/test_flywire_profile tests/test_file_attachment_security tests/test_local_admin tests/test_utils_traffic_guard tests/test_privacy_rights tests/test_realtime tests/test_realtime_nats tests/test_config $(UTIL_TESTS) $(NOTIFICATION_TESTS) tools/connhold fly-autoupdate fly-autoupdate.new tests/test_autoupdate
 	rm -rf build-wasm
 
 # --- WASM: sandboxed TASFA crypto (opt-in, experimental) -------------------
