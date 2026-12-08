@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
@@ -703,14 +704,25 @@ static pthread_mutex_t g_pending_mtx = PTHREAD_MUTEX_INITIALIZER;
 static int g_pending_files[FLYWIRE_PENDING_MAX];
 static int g_pending_len = 0;
 
-static void flywire_enqueue_file(int file_id) {
-    if (file_id <= 0) return;
+/* Returns false only when the queue is full and the id was dropped. */
+static bool flywire_enqueue_file(int file_id) {
+    if (file_id <= 0) return true;
+    bool ok = true;
     pthread_mutex_lock(&g_pending_mtx);
     for (int i = 0; i < g_pending_len; i++) {
-        if (g_pending_files[i] == file_id) { pthread_mutex_unlock(&g_pending_mtx); return; }
+        if (g_pending_files[i] == file_id) { pthread_mutex_unlock(&g_pending_mtx); return true; }
     }
     if (g_pending_len < FLYWIRE_PENDING_MAX) g_pending_files[g_pending_len++] = file_id;
+    else ok = false;
     pthread_mutex_unlock(&g_pending_mtx);
+    return ok;
+}
+
+static int flywire_pending_file_count(void) {
+    pthread_mutex_lock(&g_pending_mtx);
+    int n = g_pending_len;
+    pthread_mutex_unlock(&g_pending_mtx);
+    return n;
 }
 
 static int flywire_dequeue_file(void) {
@@ -831,21 +843,25 @@ static bool flywire_fetch_file_path(int file_id, sqlite3 *main_conn, char *file_
 }
 
 /* Queue every file whose bytes are missing or the wrong size: catches files
- * an older replica stored badly (an error page saved as the file). Runs once
- * per process, inside the fork gate. */
-static void flywire_queue_bad_files(sqlite3 *main_conn) {
+ * an older replica stored badly (an error page saved as the file), fetches
+ * that failed, and files lost on disk. Runs at startup and periodically
+ * (flywire_replica_iteration), inside the fork gate. Returns true when the
+ * pending queue filled up and some missing files were left for a rescan. */
+static bool flywire_queue_bad_files(sqlite3 *main_conn) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(main_conn, "SELECT id, file_path, size FROM files WHERE file_path LIKE 'public/uploads/%'",
-                           -1, &st, NULL) != SQLITE_OK) return;
-    int queued = 0;
+                           -1, &st, NULL) != SQLITE_OK) return false;
+    int missing = 0;
+    bool overflow = false;
     while (sqlite3_step(st) == SQLITE_ROW) {
         const char *p = (const char *)sqlite3_column_text(st, 1);
         if (!p || flywire_file_bytes_ok(p, sqlite3_column_int64(st, 2))) continue;
-        flywire_enqueue_file(sqlite3_column_int(st, 0));
-        queued++;
+        missing++;
+        if (!flywire_enqueue_file(sqlite3_column_int(st, 0))) overflow = true;
     }
     sqlite3_finalize(st);
-    if (queued > 0) CWIST_LOG_WARN("flywire: %d file(s) missing or the wrong size on disk; refetching", queued);
+    if (missing > 0) CWIST_LOG_WARN("flywire: %d file(s) missing or the wrong size on disk; refetching", missing);
+    return overflow;
 }
 
 static void flywire_queue_missing_profiles(sqlite3 *main_conn) {
@@ -1399,8 +1415,29 @@ static int flywire_poll_once(sqlite3 *main_conn, long long since) {
  * inherit a copied sqlite connection. The blocking file download itself (up
  * to 120 s) runs OUTSIDE the gate so the supervisor can keep forking workers
  * while a replica pulls a file. Returns flywire_poll_once()'s result. */
+/* Missing-file scan cadence: once when the process starts, then hourly
+ * (FLYWIRE_FILE_SCAN_SECONDS overrides). A scan that overflowed the pending
+ * queue rescans as soon as the queue drains instead of waiting an hour. */
+static long long flywire_file_scan_seconds(void) {
+    static long long cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("FLYWIRE_FILE_SCAN_SECONDS");
+        long parsed = (v && v[0]) ? strtol(v, NULL, 10) : 3600;
+        cached = (parsed > 0) ? parsed : 3600;
+    }
+    return cached;
+}
+
+static long long flywire_monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec;
+}
+
 int flywire_replica_iteration(void) {
-    static bool bad_files_queued = false;
+    static bool scanned_once = false;
+    static bool scan_overflowed = false;
+    static long long last_scan = 0;
     char file_path[PATH_MAX] = {0};
     long long expected = 0;
     int file_id = 0;
@@ -1420,10 +1457,15 @@ int flywire_replica_iteration(void) {
     long long since = flywire_checkpoint_read();
     int rc = flywire_poll_once(conn, since);
     if (rc == 0) {
-        if (!bad_files_queued) {
-            flywire_queue_bad_files(conn);
+        long long now = flywire_monotonic_seconds();
+        bool due = !scanned_once ||
+                   now - last_scan >= flywire_file_scan_seconds() ||
+                   (scan_overflowed && flywire_pending_file_count() == 0);
+        if (due) {
+            scan_overflowed = flywire_queue_bad_files(conn);
             flywire_queue_missing_profiles(conn);
-            bad_files_queued = true;
+            scanned_once = true;
+            last_scan = now;
         }
         file_id = flywire_dequeue_file();
         if (file_id > 0)
