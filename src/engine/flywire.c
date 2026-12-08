@@ -718,12 +718,7 @@ static bool flywire_enqueue_file(int file_id) {
     return ok;
 }
 
-static int flywire_pending_file_count(void) {
-    pthread_mutex_lock(&g_pending_mtx);
-    int n = g_pending_len;
-    pthread_mutex_unlock(&g_pending_mtx);
-    return n;
-}
+
 
 static int flywire_dequeue_file(void) {
     pthread_mutex_lock(&g_pending_mtx);
@@ -773,6 +768,20 @@ static void flywire_enqueue_profile(int user_id, const char *profile_url) {
     if (g_pending_profiles_len < FLYWIRE_PENDING_MAX)
         g_pending_profiles[g_pending_profiles_len++] = item;
     pthread_mutex_unlock(&g_pending_mtx);
+}
+
+static int flywire_pending_file_count(void) {
+    pthread_mutex_lock(&g_pending_mtx);
+    int n = g_pending_len;
+    pthread_mutex_unlock(&g_pending_mtx);
+    return n;
+}
+
+static bool flywire_pending_any(void) {
+    pthread_mutex_lock(&g_pending_mtx);
+    bool any = g_pending_len > 0 || g_pending_profiles_len > 0;
+    pthread_mutex_unlock(&g_pending_mtx);
+    return any;
 }
 
 static flywire_pending_profile flywire_dequeue_profile(void) {
@@ -883,6 +892,70 @@ static void flywire_queue_missing_profiles(sqlite3 *main_conn) {
 
 /* Download an asset into a temporary file and rename it only after a complete
  * 2xx response. Contains no SQLite calls and runs outside the fork gate. */
+/* One fetch of @p source_path into <file_path>.part from @p node_idx (a
+ * nodes= entry), or from the configured/current primary when node_idx < 0.
+ * Renames the part into place on a complete 2xx of the expected size. */
+static bool flywire_download_attempt(int entity_id, const char *source_path, const char *file_path,
+                                     long long expected, const char *part_path, int node_idx,
+                                     CURLcode *rc_out, long *status_out) {
+    *rc_out = CURLE_OK;
+    *status_out = 0;
+    FILE *f = fopen(part_path, "ab");
+    if (!f) {
+        CWIST_LOG_ERROR("flywire: cannot open %s for download: %s", part_path, strerror(errno));
+        return false;
+    }
+    long have = ftell(f);
+    if (expected > 0 && have >= expected) {
+        if (ftruncate(fileno(f), 0) == 0) rewind(f);
+        have = ftell(f);
+    }
+    CURL *curl = curl_easy_init();
+    if (!curl) { fclose(f); return false; }
+    char range_hdr[64];
+    struct curl_slist *headers = NULL;
+    if (have > 0) {
+        snprintf(range_hdr, sizeof(range_hdr), "Range: bytes=%ld-", have);
+        headers = curl_slist_append(headers, range_hdr);
+    }
+    char token_hdr[192];
+    snprintf(token_hdr, sizeof(token_hdr), "X-FlyWire-Token: %s", flywire_token());
+    headers = curl_slist_append(headers, token_hdr);
+    flywire_download_ctx ctx = { .f = f, .curl = curl, .have = have };
+    struct curl_slist *route = node_idx < 0 ? flywire_route_primary(curl, source_path)
+                                            : flywire_curl_target(curl, node_idx, source_path);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, flywire_download_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    CURLcode rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(headers);
+    curl_slist_free_all(route);
+    curl_easy_cleanup(curl);
+    *rc_out = rc;
+    *status_out = status;
+    bool ok = (rc == CURLE_OK) && (status == 200 || status == 206);
+    if (fclose(f) != 0) ok = false;
+    if (ok && !flywire_file_bytes_ok(part_path, expected)) {
+        CWIST_LOG_WARN("flywire: asset %d fetched with the wrong size (expected %lld)", entity_id, expected);
+        unlink(part_path);
+        return false;
+    }
+    if (ok && rename(part_path, file_path) != 0) {
+        CWIST_LOG_ERROR("flywire: cannot move %s into place: %s", part_path, strerror(errno));
+        ok = false;
+    }
+    if (!ok && status != 200 && status != 206) unlink(part_path);
+    return ok;
+}
+
+/* Fetch an asset this node is missing. The current primary is asked first;
+ * in a failover cluster every other node is then tried in nodes= order, since
+ * a node promoted after a failover may itself lack bytes that a peer holds.
+ * This also lets a primary repair its own missing files from its peers. */
 static void flywire_download_bytes(int entity_id, const char *source_path,
                                    const char *file_path, long long expected) {
     if (!source_path || !source_path[0] || !file_path || !file_path[0]) return;
@@ -908,57 +981,29 @@ static void flywire_download_bytes(int entity_id, const char *source_path,
         mkdir(dirs, 0755);
     }
 
-    FILE *f = fopen(part_path, "ab");
-    if (!f) {
-        CWIST_LOG_ERROR("flywire: cannot open %s for download: %s", part_path, strerror(errno));
-        return;
-    }
-    long have = ftell(f);
-    if (expected > 0 && have >= expected) {
-        if (ftruncate(fileno(f), 0) == 0) rewind(f);
-        have = ftell(f);
-    }
-    CURL *curl = curl_easy_init();
-    if (!curl) { fclose(f); return; }
-    char range_hdr[64];
-    struct curl_slist *headers = NULL;
-    if (have > 0) {
-        snprintf(range_hdr, sizeof(range_hdr), "Range: bytes=%ld-", have);
-        headers = curl_slist_append(headers, range_hdr);
-    }
-    char token_hdr[192];
-    snprintf(token_hdr, sizeof(token_hdr), "X-FlyWire-Token: %s", flywire_token());
-    headers = curl_slist_append(headers, token_hdr);
-    flywire_download_ctx ctx = { .f = f, .curl = curl, .have = have };
-    struct curl_slist *route = flywire_route_primary(curl, source_path);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, flywire_download_write);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-    CURLcode rc = curl_easy_perform(curl);
+    CURLcode rc = CURLE_OK;
     long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_slist_free_all(headers);
-    curl_slist_free_all(route);
-    curl_easy_cleanup(curl);
-    bool ok = (rc == CURLE_OK) && (status == 200 || status == 206);
-    if (fclose(f) != 0) ok = false;
-    if (ok && !flywire_file_bytes_ok(part_path, expected)) {
-        CWIST_LOG_WARN("flywire: asset %d fetched with the wrong size (expected %lld)", entity_id, expected);
-        unlink(part_path);
-        return;
-    }
-    if (ok && rename(part_path, file_path) != 0) {
-        CWIST_LOG_ERROR("flywire: cannot move %s into place: %s", part_path, strerror(errno));
-        ok = false;
+    bool cluster = flywire_cluster_active();
+    int self = cluster ? g_flywire.self_idx : -1;
+    int primary = cluster ? flywire_cluster_current_primary() : -1;
+    bool ok = false;
+    if (!cluster) {
+        if (!flywire_is_primary())
+            ok = flywire_download_attempt(entity_id, source_path, file_path, expected, part_path, -1, &rc, &status);
+    } else {
+        if (primary >= 0 && primary != self)
+            ok = flywire_download_attempt(entity_id, source_path, file_path, expected, part_path, primary, &rc, &status);
+        for (int i = 0; !ok && i < g_flywire.n_nodes; i++) {
+            if (i == self || i == primary) continue;
+            ok = flywire_download_attempt(entity_id, source_path, file_path, expected, part_path, i, &rc, &status);
+            if (ok) CWIST_LOG_INFO("flywire: asset %d taken from peer %s", entity_id, g_flywire.nodes[i]);
+        }
     }
     if (ok) {
         CWIST_LOG_INFO("flywire: fetched asset %d bytes (%s)", entity_id, file_path);
     } else {
-        if (status != 200 && status != 206) unlink(part_path);
-        CWIST_LOG_WARN("flywire: asset %d fetch failed (curl=%d http=%ld); will retry on next upsert",
-                       entity_id, (int)rc, status);
+        CWIST_LOG_WARN("flywire: asset %d fetch failed on every source (last curl=%d http=%ld); "
+                       "the periodic file scan retries it", entity_id, (int)rc, status);
     }
 }
 
@@ -1434,10 +1479,65 @@ static long long flywire_monotonic_seconds(void) {
     return (long long)ts.tv_sec;
 }
 
+static bool g_scanned_once = false;
+static bool g_scan_overflowed = false;
+static long long g_last_scan = 0;
+
+/* Queue missing files and profile images when a scan is due. Inside the
+ * fork gate, with an open main connection. Only the supervisor's FlyWire
+ * thread calls this, so the scan state needs no lock. */
+static bool flywire_missing_scan_due(void) {
+    return !g_scanned_once ||
+           flywire_monotonic_seconds() - g_last_scan >= flywire_file_scan_seconds() ||
+           (g_scan_overflowed && flywire_pending_file_count() == 0);
+}
+
+static void flywire_maybe_scan_missing(sqlite3 *conn) {
+    long long now = flywire_monotonic_seconds();
+    if (!flywire_missing_scan_due()) return;
+    g_scan_overflowed = flywire_queue_bad_files(conn);
+    flywire_queue_missing_profiles(conn);
+    g_scanned_once = true;
+    g_last_scan = now;
+}
+
+/* Cluster primary: repair this node's own missing files from its peers. A
+ * node promoted after a failover holds the rows but may lack bytes that only
+ * the old primary or another replica received. Same cadence as replicas;
+ * at most one file and one profile image per call. */
+void flywire_primary_file_repair_iteration(void) {
+    if (!flywire_cluster_active() || g_flywire.n_nodes < 2) return;
+    /* Nothing to scan or fetch: skip the DB open on this tick. */
+    if (!flywire_missing_scan_due() && !flywire_pending_any()) return;
+    char file_path[PATH_MAX] = {0};
+    long long expected = 0;
+    int file_id = 0;
+    flywire_pending_profile profile = {0};
+
+    fly_forkgate_enter();
+    sqlite3 *conn = NULL;
+    bool open_ok = fly_db_open_main(&conn) == SQLITE_OK;
+    if (open_ok) open_ok = db_configure_connection(conn);
+    if (!open_ok) {
+        if (conn) sqlite3_close(conn);
+        fly_forkgate_leave();
+        return;
+    }
+    flywire_maybe_scan_missing(conn);
+    file_id = flywire_dequeue_file();
+    if (file_id > 0)
+        flywire_fetch_file_path(file_id, conn, file_path, sizeof(file_path), &expected);
+    profile = flywire_dequeue_profile();
+    sqlite3_close(conn);
+    fly_forkgate_leave();
+
+    if (file_id > 0 && file_path[0])
+        flywire_download_file_bytes(file_id, file_path, expected);
+    if (profile.user_id > 0)
+        flywire_download_bytes(profile.user_id, profile.source_path, profile.file_path, 0);
+}
+
 int flywire_replica_iteration(void) {
-    static bool scanned_once = false;
-    static bool scan_overflowed = false;
-    static long long last_scan = 0;
     char file_path[PATH_MAX] = {0};
     long long expected = 0;
     int file_id = 0;
@@ -1457,16 +1557,7 @@ int flywire_replica_iteration(void) {
     long long since = flywire_checkpoint_read();
     int rc = flywire_poll_once(conn, since);
     if (rc == 0) {
-        long long now = flywire_monotonic_seconds();
-        bool due = !scanned_once ||
-                   now - last_scan >= flywire_file_scan_seconds() ||
-                   (scan_overflowed && flywire_pending_file_count() == 0);
-        if (due) {
-            scan_overflowed = flywire_queue_bad_files(conn);
-            flywire_queue_missing_profiles(conn);
-            scanned_once = true;
-            last_scan = now;
-        }
+        flywire_maybe_scan_missing(conn);
         file_id = flywire_dequeue_file();
         if (file_id > 0)
             flywire_fetch_file_path(file_id, conn, file_path, sizeof(file_path), &expected);

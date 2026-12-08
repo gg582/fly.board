@@ -17,6 +17,9 @@ bool flywire_cluster_active(void);
 /* One replica round against the current primary (flywire.c): 0 caught up,
  * -1 transient failure, 1 journal purged past our checkpoint (reseed). */
 int flywire_replica_iteration(void);
+/* Primary of a failover cluster: fetch this node's own missing file bytes
+ * from its peers (flywire.c), on the same scan cadence as replicas. */
+void flywire_primary_file_repair_iteration(void);
 /* Start the cluster thread (supervisor only, before the worker fork). */
 bool flywire_cluster_start(void);
 void flywire_cluster_stop(void);

@@ -591,8 +591,10 @@ static void *cluster_main(void *arg) {
         /* Replicas apply the feed from whichever node is primary now. A
          * journal purged past our checkpoint needs a reseed: keep making role
          * decisions but stop polling for 5 minutes at a time. */
-        if (atomic_load(&g_fs->primary_idx) != g_flywire.self_idx && now_ms() >= next_poll) {
-            if (flywire_replica_iteration() == 1) next_poll = now_ms() + 300000;
+        if (atomic_load(&g_fs->primary_idx) != g_flywire.self_idx) {
+            if (now_ms() >= next_poll && flywire_replica_iteration() == 1) next_poll = now_ms() + 300000;
+        } else {
+            flywire_primary_file_repair_iteration();
         }
         if (flywire_anti_entropy_enabled() && g_flywire.n_nodes > 1) {
             anti_entropy_peer = (anti_entropy_peer + 1) % g_flywire.n_nodes;
