@@ -86,17 +86,25 @@ static cJSON *load_json_file(const char *path) {
     return root;
 }
 
+/* Writes go to a per-writer temp file and are renamed into place, so a
+ * reader always sees a complete document. Concurrent chunk requests of one
+ * session (multiplexed over HTTP/2 or HTTP/3, across threads and serving
+ * processes) used to share a single "<path>.tmp": one writer's fopen("wb")
+ * truncated the file another had just renamed into place, and the next
+ * reader parsed an empty meta.json and answered 404 "session not found". */
 static bool save_json_file(const char *path, cJSON *root) {
     char *json = cJSON_PrintUnformatted(root);
     if (!json) return false;
-    size_t path_len = strlen(path);
-    if (path_len + 5 > PATH_MAX) { cwist_free(json); return false; }
     char temp_path[PATH_MAX];
-    memcpy(temp_path, path, path_len);
-    memcpy(temp_path + path_len, ".tmp", 5);
-    if (!file_write(temp_path, json, strlen(json))) { cwist_free(json); return false; }
+    int n = snprintf(temp_path, sizeof(temp_path), "%s.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(temp_path)) { cwist_free(json); return false; }
+    int fd = mkstemp(temp_path);
+    if (fd < 0) { cwist_free(json); return false; }
+    size_t len = strlen(json);
+    bool ok = fchmod(fd, 0644) == 0 && pwrite_all(fd, json, len, 0);
+    if (close(fd) != 0) ok = false;
     cwist_free(json);
-    if (rename(temp_path, path) != 0) { unlink(temp_path); return false; }
+    if (!ok || rename(temp_path, path) != 0) { unlink(temp_path); return false; }
     return true;
 }
 
@@ -320,6 +328,7 @@ void cleanup_upload_session(const char *upload_id) {
 }
 
 void cleanup_download_session(const char *session_id) {
+    cache_invalidate(session_id);
     char dir_path[PATH_MAX];
     download_session_dir(dir_path, sizeof(dir_path), session_id);
     cleanup_dir_tree(dir_path);

@@ -127,10 +127,12 @@ void handler_file_download_chunk(cwist_http_request *req, cwist_http_response *r
         send_json_response(res, session_error_json("download session not found"), CWIST_HTTP_NOT_FOUND);
         return;
     }
+    /* One chunk request losing its connection does not end the download:
+       other chunks of the session may be in flight on other streams
+       (HTTP/2, HTTP/3) or connections, and the client retries this one.
+       Keep the session; the queue sweep and TTL reclaim abandoned ones. */
     if (!is_client_connected(req)) {
         cJSON_Delete(meta);
-        tasfa_queue_leave(g_q_downloads, tasfa_download_session_limit(), session_id);
-        cleanup_download_session(session_id);
         send_json_response(res, session_error_json("client disconnected"), CWIST_HTTP_SERVICE_UNAVAILABLE);
         return;
     }

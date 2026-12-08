@@ -185,9 +185,17 @@ static bool finalize_disk_write(const char *upload_id, const char *upload_token,
 
     char path[PATH_MAX], temp_path[PATH_MAX];
     finalize_disk_path(path, sizeof(path), upload_id);
-    snprintf(temp_path, sizeof(temp_path), "%s.%ld.tmp", path, (long)getpid());
-    bool ok = file_write(temp_path, serialized, strlen(serialized)) && rename(temp_path, path) == 0;
-    if (!ok) unlink(temp_path);
+    /* Unique per writer: a pid-only name is shared by every thread of a
+     * serving process, and concurrent fopen("wb") truncates each other. */
+    snprintf(temp_path, sizeof(temp_path), "%s.XXXXXX", path);
+    int fd = mkstemp(temp_path);
+    bool ok = false;
+    if (fd >= 0) {
+        ok = fchmod(fd, 0644) == 0 && pwrite_all(fd, serialized, strlen(serialized), 0);
+        if (close(fd) != 0) ok = false;
+        ok = ok && rename(temp_path, path) == 0;
+        if (!ok) unlink(temp_path);
+    }
     cwist_free(serialized);
     return ok;
 }
