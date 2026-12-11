@@ -32,6 +32,7 @@ typedef struct {
     char release_url[512];
     char health_url[512];
     char state_path[PATH_MAX];
+    char status_path[PATH_MAX];
     char lock_path[PATH_MAX];
     int interval;
     int jobs;
@@ -47,12 +48,21 @@ typedef struct {
 
 static volatile sig_atomic_t autoupdate_stop;
 
+/* Last message logged in the current cycle, for the status file that the
+ * fly.board admin dashboard shows. */
+static char autoupdate_cycle_msg[512];
+
 static void autoupdate_log(const char *fmt, ...) {
     va_list ap;
     fprintf(stderr, "[autoupdate] ");
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
+    va_start(ap, fmt);
+    vsnprintf(autoupdate_cycle_msg, sizeof(autoupdate_cycle_msg), fmt, ap);
+    va_end(ap);
+    for (char *p = autoupdate_cycle_msg; *p; p++)
+        if (*p == '\n' || *p == '\r') *p = ' ';
     fputc('\n', stderr);
     fflush(stderr);
 }
@@ -189,6 +199,18 @@ static int autoupdate_state_save(const autoupdate_config *cfg, const autoupdate_
         return -1;
     }
     return 0;
+}
+
+/* Result of the last cycle, read by fly.board's admin dashboard:
+ * at=<epoch> ok=<0|1> message=<last log line of the cycle>. Best effort. */
+static void autoupdate_status_save(const autoupdate_config *cfg, bool ok) {
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->status_path) >= (int)sizeof(tmp)) return;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    bool written = fprintf(f, "at=%lld\nok=%d\nmessage=%s\n", (long long)time(NULL), ok ? 1 : 0,
+                           autoupdate_cycle_msg) >= 0;
+    if (fclose(f) != 0 || !written || rename(tmp, cfg->status_path) != 0) unlink(tmp);
 }
 
 static int autoupdate_copy(const char *src, const char *dst) {
@@ -517,6 +539,14 @@ int main(int argc, char **argv) {
     const char *state_env = getenv("FLY_AUTOUPDATE_STATE");
     if (state_env && state_env[0]) snprintf(cfg.state_path, sizeof(cfg.state_path), "%s", state_env);
     else autoupdate_path(cfg.state_path, sizeof(cfg.state_path), cfg.root, "data/.autoupdate.state");
+    {
+        /* Cycle status lives next to the state file: <x>.state -> <x>.status. */
+        size_t sl = strlen(cfg.state_path);
+        if (sl > 6 && !strcmp(cfg.state_path + sl - 6, ".state"))
+            snprintf(cfg.status_path, sizeof(cfg.status_path), "%.*s.status", (int)(sl - 6), cfg.state_path);
+        else
+            snprintf(cfg.status_path, sizeof(cfg.status_path), "%.*s.status", (int)(sizeof(cfg.status_path) - 8), cfg.state_path);
+    }
     const char *lock = getenv("FLY_AUTOUPDATE_LOCK");
     if (lock && lock[0]) snprintf(cfg.lock_path, sizeof(cfg.lock_path), "%s", lock);
     else autoupdate_path(cfg.lock_path, sizeof(cfg.lock_path), cfg.root, "data/.autoupdate.lock");
@@ -550,12 +580,17 @@ int main(int argc, char **argv) {
     autoupdate_log("started (release-only fly.board, Homebrew CWIST)");
     do {
         bool cwist_changed = false, release_changed = false, blocked = false;
+        bool cycle_ok = true;
         char release_tag[TAG_SIZE] = {0};
+        autoupdate_cycle_msg[0] = '\0';
         if (autoupdate_cwist(&cfg, &cwist_changed) != 0) blocked = true;
         if (!blocked && cfg.enable_flyboard) {
-            if (autoupdate_release(&cfg, &state, release_tag, &release_changed, &blocked) != 0)
+            if (autoupdate_release(&cfg, &state, release_tag, &release_changed, &blocked) != 0) {
                 autoupdate_log("release check failed; local files were not reset");
+                cycle_ok = false;
+            }
         }
+        if (blocked) cycle_ok = false;
         if (!blocked && (cwist_changed || release_changed)) {
             bool self_updated = false;
             if (autoupdate_build_restart(&cfg, release_changed, &self_updated) == 0) {
@@ -569,17 +604,22 @@ int main(int argc, char **argv) {
                     if (autoupdate_path(daemon, sizeof(daemon), cfg.root, "fly-autoupdate") == 0) {
                         char *next_argv[] = {daemon, NULL};
                         autoupdate_log("restarting with the updated updater");
+                        autoupdate_status_save(&cfg, true);
                         close(lock_fd);
                         execv(daemon, next_argv);
                         autoupdate_log("cannot restart the updater: %s", strerror(errno));
                         return 1;
                     }
                 }
-            } else if (release_changed) {
-                snprintf(state.failed, TAG_SIZE, "%s", release_tag);
-                if (autoupdate_state_save(&cfg, &state) != 0) autoupdate_log("cannot record the failed release");
+            } else {
+                cycle_ok = false;
+                if (release_changed) {
+                    snprintf(state.failed, TAG_SIZE, "%s", release_tag);
+                    if (autoupdate_state_save(&cfg, &state) != 0) autoupdate_log("cannot record the failed release");
+                }
             }
         }
+        autoupdate_status_save(&cfg, cycle_ok);
         if (!cfg.once) {
             time_t deadline = time(NULL) + cfg.interval;
             while (!autoupdate_stop) {

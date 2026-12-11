@@ -3,6 +3,7 @@
 #include "engine/flywire.h"
 #include "engine/flywire_cluster.h"
 #include "engine/flywire_anti_entropy.h"
+#include "engine/flywire_status.h"
 #include "engine/forkgate.h"
 #include "auth/auth.h"
 #include "db/db.h"
@@ -251,6 +252,7 @@ void handler_flywire_feed(cwist_http_request *req, cwist_http_response *res) {
         cJSON_Delete(err);
         return;
     }
+    flywire_status_record_peer(req);
 
     long long since = 0;
     const char *since_s = cwist_query_map_get(req->query_params, "since");
@@ -330,6 +332,7 @@ void handler_flywire_feed(cwist_http_request *req, cwist_http_response *res) {
         cJSON_AddStringToObject(doc, "appearance", digest);
     }
     if (flywire_cluster_active()) cJSON_AddNumberToObject(doc, "epoch", (double)flywire_cluster_epoch());
+    cJSON_AddItemToObject(doc, "nodes", flywire_status_nodes_for_feed());
     flywire_send_json(res, doc, CWIST_HTTP_OK);
     cJSON_Delete(doc);
 }
@@ -999,6 +1002,7 @@ static void flywire_download_bytes(int entity_id, const char *source_path,
             if (ok) CWIST_LOG_INFO("flywire: asset %d taken from peer %s", entity_id, g_flywire.nodes[i]);
         }
     }
+    flywire_status_note_fetch(entity_id, ok, (int)rc, status);
     if (ok) {
         CWIST_LOG_INFO("flywire: fetched asset %d bytes (%s)", entity_id, file_path);
     } else {
@@ -1315,6 +1319,18 @@ static int flywire_poll_once(sqlite3 *main_conn, long long since) {
     char token_hdr[192];
     snprintf(token_hdr, sizeof(token_hdr), "X-FlyWire-Token: %s", flywire_token());
     struct curl_slist *headers = curl_slist_append(NULL, token_hdr);
+    /* This node's health report rides along for the primary's admin view. */
+    char *report = flywire_status_header_value();
+    if (report) {
+        size_t hl = strlen(report) + 32;
+        char *hdr = malloc(hl);
+        if (hdr) {
+            snprintf(hdr, hl, "X-FlyWire-Node-Status: %s", report);
+            headers = curl_slist_append(headers, hdr);
+            free(hdr);
+        }
+        free(report);
+    }
     struct curl_slist *route = flywire_route_primary(curl, path);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, flywire_feed_write);
@@ -1342,6 +1358,11 @@ static int flywire_poll_once(sqlite3 *main_conn, long long since) {
     curl_easy_cleanup(curl);
     if (rc != CURLE_OK || status != 200) {
         free(buf.data);
+        {
+            char why[160];
+            snprintf(why, sizeof(why), "feed fetch failed: curl=%d (%s) http=%ld", (int)rc, curl_easy_strerror(rc), status);
+            flywire_status_note_feed(false, why, -1);
+        }
         CWIST_LOG_WARN("flywire: feed fetch failed (curl=%d %s http=%ld connect=%.2fs tls=%.2fs "
                        "first_byte=%.2fs total=%.2fs); retrying",
                        (int)rc, curl_easy_strerror(rc), status, t_conn, t_tls, t_first, t_total);
@@ -1352,11 +1373,17 @@ static int flywire_poll_once(sqlite3 *main_conn, long long since) {
     free(buf.data);
     if (!doc) {
         CWIST_LOG_WARN("flywire: feed returned unparseable JSON; retrying");
+        flywire_status_note_feed(false, "feed returned unparseable JSON", -1);
         return -1;
     }
     cJSON *okj = cJSON_GetObjectItem(doc, "ok");
     if (!cJSON_IsTrue(okj)) {        const char *err = cJSON_GetObjectItem(doc, "error") && cJSON_IsString(cJSON_GetObjectItem(doc, "error"))
                               ? cJSON_GetObjectItem(doc, "error")->valuestring : "?";
+        {
+            char why[160];
+            snprintf(why, sizeof(why), "feed error: %s", err);
+            flywire_status_note_feed(false, why, -1);
+        }
         if (strcmp(err, "journal_purged") == 0) {
             CWIST_LOG_ERROR("flywire: the primary no longer has journal rows for our checkpoint "
                             "(seq %lld). RESEED this replica: fly_board --restore <archive from the primary>.", since);
@@ -1382,6 +1409,11 @@ static int flywire_poll_once(sqlite3 *main_conn, long long since) {
         }
     }
 
+    {
+        cJSON *ls = cJSON_GetObjectItem(doc, "latest_seq");
+        flywire_status_note_feed(true, NULL, cJSON_IsNumber(ls) ? (long long)ls->valuedouble : -1);
+        flywire_status_store_view(cJSON_GetObjectItem(doc, "nodes"));
+    }
     cJSON *ver = cJSON_GetObjectItem(doc, "version");
     if (cJSON_IsString(ver) && ver->valuestring) flywire_maybe_auto_upgrade(ver->valuestring);
     cJSON *appearance = cJSON_GetObjectItem(doc, "appearance");
@@ -1584,6 +1616,7 @@ static void *flywire_replica_loop(void *arg) {
              * telling the operator to reseed. Never auto-restore. */
             sleep(300);
         }
+        flywire_status_tick();
         /* CWIST full GC is enabled process-wide; this long-lived thread would
          * otherwise accumulate tracked allocations until it exits. */
         cwist_gc_scope_flush();
@@ -1595,7 +1628,9 @@ bool flywire_start(void) {
     /* Failover cluster: one thread decides roles and, while this node is a
      * replica, also runs the apply rounds (flywire_cluster.c). */
     if (flywire_cluster_configured()) return flywire_cluster_start();
-    if (!flywire_is_replica()) return true; /* off or primary: nothing to spawn */
+    /* A primary only keeps its own node report fresh for the admin view. */
+    if (flywire_is_primary()) return flywire_status_start_primary_thread();
+    if (!flywire_is_replica()) return true; /* off: nothing to spawn */
     atomic_store_explicit(&g_flywire_running, true, memory_order_release);
     pthread_t thread;
     if (pthread_create(&thread, NULL, flywire_replica_loop, NULL) != 0) {

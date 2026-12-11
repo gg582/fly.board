@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "engine/flywire.h"
 #include "engine/flywire_cluster.h"
+#include "engine/flywire_status.h"
 #include "engine/flywire_anti_entropy.h"
 #include "engine/forkgate.h"
 #include "engine/bdr.h"
@@ -596,6 +597,7 @@ static void *cluster_main(void *arg) {
         } else {
             flywire_primary_file_repair_iteration();
         }
+        flywire_status_tick();
         if (flywire_anti_entropy_enabled() && g_flywire.n_nodes > 1) {
             anti_entropy_peer = (anti_entropy_peer + 1) % g_flywire.n_nodes;
             if (anti_entropy_peer == g_flywire.self_idx)

@@ -7,6 +7,7 @@
 #include "utils/email.h"
 #include "utils/moderation_filter.h"
 #include "engine/flywire.h"
+#include "engine/flywire_status.h"
 #include "engine/community.h"
 #include "engine/bdr.h"
 #include "../db/subscriber.h"
@@ -66,6 +67,9 @@ void handler_admin_dashboard(cwist_http_request *req, cwist_http_response *res) 
         cJSON_AddStringToObject(flywire, "journal_count", buf);
         cJSON_AddStringToObject(flywire, "token_set", flywire_token()[0] ? "1" : "0");
     }
+    /* Every node's health report (own first): replication, missing files,
+     * last autoupdate cycle. */
+    cJSON_AddItemToObject(flywire, "nodes", flywire_status_nodes_view());
     cwist_sstring *page = render_admin_dashboard(is_dark(req), pp, is_mobile_request(req), msg,
                                                  db_report_count_open(req->db), backup, flywire,
                                                  db_subscriber_list(req->db, 50, 0),

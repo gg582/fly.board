@@ -471,6 +471,152 @@ static void append_upload_policy_section(cwist_sstring *b, const char *msg) {
         "</script></section>");
 }
 
+static double node_num(cJSON *o, const char *key, double def) {
+    cJSON *v = cJSON_GetObjectItem(o, key);
+    return cJSON_IsNumber(v) ? v->valuedouble : def;
+}
+
+static const char *node_str(cJSON *o, const char *key) {
+    cJSON *v = cJSON_GetObjectItem(o, key);
+    return cJSON_IsString(v) && v->valuestring ? v->valuestring : "";
+}
+
+static void append_age(cwist_sstring *b, long long secs) {
+    char buf[48];
+    if (secs < 0) snprintf(buf, sizeof(buf), "unknown");
+    else if (secs < 120) snprintf(buf, sizeof(buf), "%llds ago", secs);
+    else if (secs < 7200) snprintf(buf, sizeof(buf), "%lldm ago", secs / 60);
+    else if (secs < 172800) snprintf(buf, sizeof(buf), "%lldh ago", secs / 3600);
+    else snprintf(buf, sizeof(buf), "%lldd ago", secs / 86400);
+    cwist_sstring_append(b, buf);
+}
+
+#define NODE_BAD "<span style='color:#c00'>"
+/* A report older than this means the node stopped reporting. */
+#define NODE_STALE_SECONDS 120
+
+/* One row per node: role, version, sync, files on disk, autoupdate. */
+static void append_flywire_nodes(cwist_sstring *b, cJSON *nodes) {
+    if (!cJSON_IsArray(nodes) || cJSON_GetArraySize(nodes) == 0) {
+        cwist_sstring_append(b, "<p class='board-card-desc'>No node reports yet: each node writes one about 15 seconds after it starts.</p>");
+        return;
+    }
+    cwist_sstring_append(b, "<div style='overflow-x:auto'><table class='admin-table' style='width:100%;border-collapse:collapse'>"
+                            "<thead><tr><th style='text-align:left'>Node</th><th style='text-align:left'>Version</th>"
+                            "<th style='text-align:left'>Sync</th><th style='text-align:left'>Files</th>"
+                            "<th style='text-align:left'>Autoupdate</th><th style='text-align:left'>Report</th></tr></thead><tbody>");
+    char buf[256];
+    cJSON *n = NULL;
+    cJSON_ArrayForEach(n, nodes) {
+        const char *role = node_str(n, "role");
+        bool replica = !strcmp(role, "replica");
+        long long age = (long long)node_num(n, "age", -1);
+        cwist_sstring_append(b, "<tr style='border-top:1px solid rgba(127,127,127,.25)'><td><code>");
+        cwist_sstring_append_escaped(b, node_str(n, "node"));
+        cwist_sstring_append(b, "</code><br><small>");
+        cwist_sstring_append_escaped(b, role);
+        if (cJSON_IsTrue(cJSON_GetObjectItem(n, "self"))) cwist_sstring_append(b, " &middot; this node");
+        cwist_sstring_append(b, "</small></td><td><code>");
+        cwist_sstring_append_escaped(b, node_str(n, "version"));
+        cwist_sstring_append(b, "</code></td><td>");
+
+        /* Sync */
+        if (replica) {
+            long long latest = (long long)node_num(n, "latest_seq", -1);
+            long long cp = (long long)node_num(n, "checkpoint", 0);
+            const char *ferr = node_str(n, "feed_error");
+            if (ferr[0]) {
+                cwist_sstring_append(b, NODE_BAD);
+                cwist_sstring_append_escaped(b, ferr);
+                cwist_sstring_append(b, "</span><br>");
+            }
+            if (latest >= 0) {
+                long long lag = latest - cp;
+                snprintf(buf, sizeof(buf), "%sseq %lld, %lld row%s behind%s", lag > 200 ? NODE_BAD : "",
+                         cp, lag, lag == 1 ? "" : "s", lag > 200 ? "</span>" : "");
+            } else {
+                snprintf(buf, sizeof(buf), "seq %lld, primary not reached yet", cp);
+            }
+            cwist_sstring_append(b, buf);
+        } else {
+            snprintf(buf, sizeof(buf), "journal seq %lld", (long long)node_num(n, "journal_max", -1));
+            cwist_sstring_append(b, buf);
+        }
+        cwist_sstring_append(b, "</td><td>");
+
+        /* Files */
+        int total = (int)node_num(n, "files_total", -1);
+        int missing = (int)node_num(n, "files_missing", -1);
+        if (total < 0) {
+            cwist_sstring_append(b, "not scanned yet");
+        } else if (missing == 0) {
+            snprintf(buf, sizeof(buf), "all %d present", total);
+            cwist_sstring_append(b, buf);
+        } else {
+            snprintf(buf, sizeof(buf), NODE_BAD "%d of %d missing</span>", missing, total);
+            cwist_sstring_append(b, buf);
+            cJSON *sample = cJSON_GetObjectItem(n, "missing_sample");
+            if (cJSON_IsArray(sample) && cJSON_GetArraySize(sample) > 0) {
+                cwist_sstring_append(b, "<br><small>ids");
+                cJSON *id = NULL;
+                cJSON_ArrayForEach(id, sample) {
+                    if (!cJSON_IsNumber(id)) continue;
+                    snprintf(buf, sizeof(buf), " %d", (int)id->valuedouble);
+                    cwist_sstring_append(b, buf);
+                }
+                if (missing > cJSON_GetArraySize(sample)) cwist_sstring_append(b, " &hellip;");
+                cwist_sstring_append(b, "</small>");
+            }
+        }
+        const char *fetch_err = node_str(n, "fetch_error");
+        if (fetch_err[0]) {
+            snprintf(buf, sizeof(buf), "<br><small>" NODE_BAD "last fetch failed: file %d, ",
+                     (int)node_num(n, "fetch_error_id", 0));
+            cwist_sstring_append(b, buf);
+            cwist_sstring_append_escaped(b, fetch_err);
+            cwist_sstring_append(b, "</span></small>");
+        }
+        cwist_sstring_append(b, "</td><td>");
+
+        /* Autoupdate */
+        cJSON *au = cJSON_GetObjectItem(n, "autoupdate");
+        if (!cJSON_IsObject(au)) {
+            cwist_sstring_append(b, "<small>no updater state</small>");
+        } else {
+            const char *last = node_str(au, "last");
+            const char *failed = node_str(au, "failed");
+            const char *msg = node_str(au, "message");
+            bool ok = node_num(au, "ok", 1) != 0;
+            cwist_sstring_append(b, "<code>");
+            cwist_sstring_append_escaped(b, last[0] ? last : "-");
+            cwist_sstring_append(b, "</code>");
+            if (failed[0]) {
+                cwist_sstring_append(b, "<br>" NODE_BAD "failed: ");
+                cwist_sstring_append_escaped(b, failed);
+                cwist_sstring_append(b, "</span>");
+            }
+            if (msg[0]) {
+                cwist_sstring_append(b, ok ? "<br><small>" : "<br><small>" NODE_BAD);
+                cwist_sstring_append_escaped(b, msg);
+                cwist_sstring_append(b, ok ? "</small>" : "</span></small>");
+            }
+            long long at = (long long)node_num(au, "at", 0);
+            long long rep_at = (long long)node_num(n, "at", 0);
+            if (at > 0 && rep_at >= at) {
+                cwist_sstring_append(b, "<br><small>checked ");
+                append_age(b, rep_at - at + (age > 0 ? age : 0));
+                cwist_sstring_append(b, "</small>");
+            }
+        }
+        cwist_sstring_append(b, "</td><td>");
+        if (age < 0 || age > NODE_STALE_SECONDS) cwist_sstring_append(b, NODE_BAD "stale, ");
+        append_age(b, age);
+        if (age < 0 || age > NODE_STALE_SECONDS) cwist_sstring_append(b, "</span>");
+        cwist_sstring_append(b, "</td></tr>");
+    }
+    cwist_sstring_append(b, "</tbody></table></div>");
+}
+
 static void append_flywire_section(cwist_sstring *b, cJSON *fw) {
     const char *mode = bstr(fw, "mode");
     cwist_sstring_append(b, "<section id='flywire' class='board-line fade-in' style='animation-delay:0.22s'><div class='board-line-head'><h2 class='board-line-title'>FlyWire</h2></div>");
@@ -497,6 +643,10 @@ static void append_flywire_section(cwist_sstring *b, cJSON *fw) {
         }
     }
     cwist_sstring_append(b, "</p>");
+    if (mode[0] && strcmp(mode, "off") != 0) {
+        cwist_sstring_append(b, "<h3 style='margin:1rem 0 .5rem'>Nodes</h3>");
+        append_flywire_nodes(b, cJSON_GetObjectItem(fw, "nodes"));
+    }
     cwist_sstring_append(b, "<p class='board-card-desc'>Editing is not available here in this version: operators edit <code>flywire.settings</code> (mode, primary_url, token, poll_seconds) and restart the service.</p>");
     cwist_sstring_append(b, "</section>");
 }

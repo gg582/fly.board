@@ -253,6 +253,7 @@ SRCS := src/main.c \
         src/engine/db.c \
         src/engine/flywire.c \
         src/engine/flywire_cluster.c \
+        src/engine/flywire_status.c \
         src/engine/forkgate.c \
         src/engine/refresh.c \
         src/engine/community.c \
@@ -466,6 +467,18 @@ tests/test_flywire_profile: tests/test_flywire_profile.c $(SERVER_OBJS) $(MD4C_L
 check-flywire-profile: tests/test_flywire_profile
 	./tests/test_flywire_profile
 
+tests/test_flywire_node_status: tests/test_flywire_node_status.c $(SERVER_OBJS) $(MD4C_LIB) $(LIBMAGIC_A)
+	$(CC) $(CFLAGS) -o $@ $< $(SERVER_OBJS) $(LDFLAGS) $(LIBS)
+
+tests/test_flywire_nodes_render: tests/test_flywire_nodes_render.c $(SERVER_OBJS) $(MD4C_LIB) $(LIBMAGIC_A)
+	$(CC) $(CFLAGS) -o $@ $< $(SERVER_OBJS) $(LDFLAGS) $(LIBS)
+
+# The node status test writes data/flywire/: run it in a scratch directory.
+.PHONY: check-flywire-status
+check-flywire-status: tests/test_flywire_node_status tests/test_flywire_nodes_render
+	./tests/test_flywire_nodes_render
+	@d=$$(mktemp -d) && (cd "$$d" && $(CURDIR)/tests/test_flywire_node_status); rc=$$?; rm -rf "$$d"; exit $$rc
+
 tests/test_post_lock: tests/test_post_lock.c $(SERVER_OBJS) $(MD4C_LIB) $(LIBMAGIC_A)
 	$(CC) $(CFLAGS) -o $@ $< $(SERVER_OBJS) $(LDFLAGS) $(LIBS)
 
@@ -640,11 +653,11 @@ check-autoupdate: fly-autoupdate tests/test_autoupdate
 	./tests/test_autoupdate
 	sh tests/test_autoupdate.sh ./fly-autoupdate
 
-test: check-utils check-tasfa-compression check-tasfa-endpoint check-render check-multipart check-tasfa-finalize check-flywire-profile check-file-attachment-security check-local-admin check-community check-audit check-traffic-guard check-notifications check-sqlite-partition-poc check-privacy-rights check-realtime check-realtime-http check-realtime-nats check-acme-cluster check-autoupdate $(TARGET)
+test: check-utils check-tasfa-compression check-tasfa-endpoint check-render check-multipart check-tasfa-finalize check-flywire-profile check-flywire-status check-file-attachment-security check-local-admin check-community check-audit check-traffic-guard check-notifications check-sqlite-partition-poc check-privacy-rights check-realtime check-realtime-http check-realtime-nats check-acme-cluster check-autoupdate $(TARGET)
 	./tools/smoke_test.sh
 
 clean:
-	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET) $(MAIL_TOOLS) $(RENDER_TESTS) $(MP_TESTS) tests/render_file tests/test_leak_loop tests/test_tasfa_finalize_cache tests/test_flywire_profile tests/test_file_attachment_security tests/test_local_admin tests/test_utils_traffic_guard tests/test_privacy_rights tests/test_realtime tests/test_realtime_nats tests/test_config $(UTIL_TESTS) $(NOTIFICATION_TESTS) tools/connhold fly-autoupdate fly-autoupdate.new tests/test_autoupdate
+	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET) $(MAIL_TOOLS) $(RENDER_TESTS) $(MP_TESTS) tests/render_file tests/test_leak_loop tests/test_tasfa_finalize_cache tests/test_flywire_profile tests/test_flywire_node_status tests/test_flywire_nodes_render tests/test_file_attachment_security tests/test_local_admin tests/test_utils_traffic_guard tests/test_privacy_rights tests/test_realtime tests/test_realtime_nats tests/test_config $(UTIL_TESTS) $(NOTIFICATION_TESTS) tools/connhold fly-autoupdate fly-autoupdate.new tests/test_autoupdate
 	rm -rf build-wasm
 
 # --- WASM: sandboxed TASFA crypto (opt-in, experimental) -------------------
