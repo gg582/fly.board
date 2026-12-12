@@ -279,6 +279,68 @@ int main(void) {
     cwist_http_request_destroy(c.req);
     cwist_http_response_destroy(c.res);
 
+    /* Attachments of a locked post: a video and its subtitle. Readers need
+     * the grant; a FlyWire peer replicating the bytes needs only the
+     * cluster token (it used to get 404, so replicas never had the media
+     * and unlocked readers routed there saw no video or subtitles). */
+    {
+        const char *vpath = "/tmp/flytest_post_lock_clip.mp4";
+        const char *spath = "/tmp/flytest_post_lock_clip.srt";
+        static const char mp4[] = "\x00\x00\x00\x18" "ftypmp42 fake video bytes";
+        static const char srt[] = "1\n00:00:00,000 --> 00:00:01,000\nhi\n";
+        FILE *vf = fopen(vpath, "wb");
+        if (vf) { fwrite(mp4, 1, sizeof(mp4) - 1, vf); fclose(vf); }
+        FILE *sf = fopen(spath, "wb");
+        if (sf) { fwrite(srt, 1, sizeof(srt) - 1, sf); fclose(sf); }
+        int ids[2] = {
+            db_file_create_volume_get_id(&g_db, id, author, "clip.mp4", "video/mp4", vpath, sizeof(mp4) - 1),
+            db_file_create_volume_get_id(&g_db, id, author, "clip.srt", "application/x-subrip", spath, sizeof(srt) - 1),
+        };
+        CHECK(ids[0] > 0 && ids[1] > 0, "attach video and subtitle");
+        snprintf(g_flywire.token, sizeof(g_flywire.token), "%s", "cluster-token");
+        g_config.max_concurrent_downloads = 8;
+        const char *names[2] = {"video", "subtitle"};
+        for (int k = 0; k < 2; k++) {
+            char idbuf[16], name[128];
+            snprintf(idbuf, sizeof(idbuf), "%d", ids[k]);
+            cJSON *file = db_file_get(&g_db, ids[k]);
+
+            c = call_new(NULL, slug, cookie, NULL);
+            snprintf(name, sizeof(name), "grant opens the %s", names[k]);
+            CHECK(file && file_lock_for(c.req, file) == FILE_LOCK_GRANTED, name);
+            cwist_query_map_set(c.req->path_params, "id", idbuf);
+            handler_file_download_handshake(c.req, c.res);
+            snprintf(name, sizeof(name), "grant opens the %s TASFA handshake", names[k]);
+            CHECK(c.res->status_code == CWIST_HTTP_OK && strstr(body_of(c.res), "session_id"), name);
+            cwist_http_request_destroy(c.req);
+            cwist_http_response_destroy(c.res);
+
+            c = call_new(NULL, slug, NULL, NULL);
+            snprintf(name, sizeof(name), "no grant: the %s stays locked", names[k]);
+            CHECK(file && file_lock_for(c.req, file) == FILE_LOCK_DENIED, name);
+            cwist_http_header_add(&c.req->headers, "X-FlyWire-Token", "wrong-token");
+            snprintf(name, sizeof(name), "wrong peer token: the %s stays locked", names[k]);
+            CHECK(file && file_lock_for(c.req, file) == FILE_LOCK_DENIED, name);
+            cwist_http_request_destroy(c.req);
+            cwist_http_response_destroy(c.res);
+
+            c = call_new(NULL, slug, NULL, NULL);
+            cwist_http_header_add(&c.req->headers, "X-FlyWire-Token", "cluster-token");
+            cwist_query_map_set(c.req->path_params, "id", idbuf);
+            snprintf(name, sizeof(name), "FlyWire peer may replicate the %s", names[k]);
+            CHECK(file && file_lock_for(c.req, file) == FILE_LOCK_OPEN, name);
+            handler_file_download(c.req, c.res);
+            snprintf(name, sizeof(name), "FlyWire peer download of the %s succeeds", names[k]);
+            CHECK((int)c.res->status_code == 200 || (int)c.res->status_code == 0, name);
+            cwist_http_request_destroy(c.req);
+            cwist_http_response_destroy(c.res);
+            if (file) cJSON_Delete(file);
+        }
+        g_flywire.token[0] = '\0';
+        remove(vpath);
+        remove(spath);
+    }
+
     /* Same anonymous cache key without the cookie: still the prompt. */
     c = call_new(NULL, slug, NULL, NULL);
     handler_post_get(c.req, c.res);

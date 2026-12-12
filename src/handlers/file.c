@@ -211,6 +211,12 @@ static __thread bool t_file_private = false;
 static file_lock_t lock_for_post(cwist_http_request *req, int post_id) {
     t_file_private = false;
     if (!req || post_id <= 0) return FILE_LOCK_OPEN;
+    /* A FlyWire peer replicating the file: it holds the cluster token and
+     * the whole database already, and enforces the lock itself when it
+     * serves visitors. Gating it here left every replica without the
+     * attachments of locked posts, so unlocked readers routed there got
+     * no video or subtitles. */
+    if (flywire_request_authorized(req)) return FILE_LOCK_OPEN;
     /* Only the emptiness of the hash matters here. */
     char hash[8];
     int ver = 0;
