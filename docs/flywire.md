@@ -29,7 +29,8 @@ the `X-FlyWire-Token` header and is only registered when the token is set.
 every `poll_seconds`, where `<seq>` is the local checkpoint
 (`data/.flywire_seq`, written after every applied batch). Each row is applied
 as an upsert or delete against the local SQLite databases. Missing file
-payloads are re-queued for a later pass. The feed page also carries the
+payloads are re-queued for a later pass; a transfer cut off by the 120 s
+limit resumes where it stopped. The feed page also carries the
 primary's version; a mismatch triggers `flywire-upgrade.sh` when
 `auto_upgrade=1`.
 

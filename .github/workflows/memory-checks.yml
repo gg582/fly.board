@@ -312,6 +312,16 @@ jobs:
         env:
           EXTRA_CFLAGS: -I${{ github.workspace }}/third_party/libttak/include
 
+      - name: Run FlyWire missing-file repair test
+        run: make check-flywire-fetch
+        env:
+          EXTRA_CFLAGS: -I${{ github.workspace }}/third_party/libttak/include
+
+      - name: Run locked post test
+        run: make check-post-lock
+        env:
+          EXTRA_CFLAGS: -I${{ github.workspace }}/third_party/libttak/include
+
       - name: Run Local Admin authentication and transfer test
         run: make check-local-admin
         env:
