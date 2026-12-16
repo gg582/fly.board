@@ -17,6 +17,7 @@ mkdir -p "$BIN"
 cat > "$BIN/brew" <<'EOF'
 #!/bin/sh
 printf 'brew %s\n' "$*" >> "$MOCK_ROOT/commands.log"
+if [ "$1" = outdated ] && [ -f "$MOCK_ROOT/brew-broken" ]; then exit 1; fi
 case "$1" in
     --prefix) printf '%s/homebrew\n' "$MOCK_ROOT" ;;
     outdated) if [ -f "$MOCK_ROOT/brew-outdated" ]; then printf 'cwist (4.4.3) < 4.4.4\n'; exit 1; fi ;;
@@ -30,6 +31,7 @@ EOF
 cat > "$BIN/make" <<'EOF'
 #!/bin/sh
 printf 'make %s\n' "$*" >> "$MOCK_ROOT/commands.log"
+if [ -f "$MOCK_ROOT/make-broken" ]; then exit 2; fi
 for arg in "$@"; do
     case "$arg" in
         CWIST_PREFIX=*)
@@ -190,5 +192,48 @@ grep -q 'restarting with the updated updater' "$TMP/daemon.log"
 grep -q '^last=v0.0.5$' "$NODE/data/.autoupdate.state"
 [ "$(git -C "$NODE" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
 printf 'PASS: updater re-exec releases its singleton lock\n'
+
+publish() {
+    cd "$WORK"
+    printf '%s\n' "$1" > tracked.txt
+    git commit -q -am "release $1"
+    git tag "$1"
+    git push -q origin main
+    git push -q origin "$1"
+    printf '{"tag_name":"%s","draft":false,"prerelease":false}\n' "$1" > "$RELEASE_JSON"
+    : > "$TMP/commands.log"
+}
+
+publish v0.0.6
+touch "$TMP/brew-broken"
+run_daemon
+[ "$(git -C "$NODE" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]
+grep -q '^make ' "$TMP/commands.log"
+grep -q '^last=v0.0.6$' "$NODE/data/.autoupdate.state"
+grep -q '^ok=0$' "$NODE/data/.autoupdate.status"
+rm "$TMP/brew-broken"
+printf 'PASS: a Homebrew failure does not hold back a fly.board release\n'
+
+publish v0.0.7
+git -C "$NODE" pull -q --ff-only origin main
+run_daemon
+grep -q '^make ' "$TMP/commands.log"
+grep -q '^last=v0.0.7$' "$NODE/data/.autoupdate.state"
+printf 'PASS: merged source without a recorded build is built\n'
+
+publish v0.0.8
+touch "$TMP/make-broken"
+run_daemon
+grep -q '^failed=v0.0.8$' "$NODE/data/.autoupdate.state"
+rm "$TMP/make-broken"
+: > "$TMP/commands.log"
+run_daemon
+! grep -q '^make ' "$TMP/commands.log"
+touch "$TMP/brew-outdated"
+run_daemon
+rm "$TMP/brew-outdated"
+grep -q '^make ' "$TMP/commands.log"
+grep -q '^last=v0.0.8$' "$NODE/data/.autoupdate.state"
+printf 'PASS: a failed release is retried once CWIST changes\n'
 
 printf 'autoupdate integration tests passed\n'

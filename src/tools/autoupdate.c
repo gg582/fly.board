@@ -373,9 +373,12 @@ static int autoupdate_release(const autoupdate_config *cfg, autoupdate_state *st
         return 0;
     }
     if (!strcmp(head, released)) {
-        snprintf(state->last, TAG_SIZE, "%s", release_tag);
-        state->failed[0] = '\0';
-        return autoupdate_state_save(cfg, state);
+        /* The source is there but no build of it was recorded: an earlier
+         * cycle was interrupted after the merge, or someone pulled by hand.
+         * Build it, or the node would keep running the old binary for good. */
+        autoupdate_log("fly.board release %s is checked out but not built yet", release_tag);
+        *changed = true;
+        return 0;
     }
     char *already[] = {"merge-base", "--is-ancestor", released, head, NULL};
     if (autoupdate_git(cfg->root, already) == 0) {
@@ -583,8 +586,12 @@ int main(int argc, char **argv) {
         bool cycle_ok = true;
         char release_tag[TAG_SIZE] = {0};
         autoupdate_cycle_msg[0] = '\0';
-        if (autoupdate_cwist(&cfg, &cwist_changed) != 0) blocked = true;
-        if (!blocked && cfg.enable_flyboard) {
+        /* A broken Homebrew must not hold back fly.board releases: they
+         * build against whatever CWIST is installed. */
+        if (autoupdate_cwist(&cfg, &cwist_changed) != 0) cycle_ok = false;
+        /* A release that failed with the old CWIST may work with the new one. */
+        if (cwist_changed) state.failed[0] = '\0';
+        if (cfg.enable_flyboard) {
             if (autoupdate_release(&cfg, &state, release_tag, &release_changed, &blocked) != 0) {
                 autoupdate_log("release check failed; local files were not reset");
                 cycle_ok = false;

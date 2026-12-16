@@ -30,8 +30,12 @@ The updater never runs `git reset`, `git clean`, or a force push.
   systemd plus HTTP health checks must pass. A failed check restores
   `fly_board.prev` and records a failed fly.board release to prevent a restart
   loop.
-- A failed release is retried only when a different release becomes latest or
-  an operator clears its state after fixing the cause.
+- A failed release is retried only when a different release becomes latest,
+  CWIST is upgraded, or an operator clears its state after fixing the cause.
+- A Homebrew failure does not hold back a fly.board release; the release is
+  built against the installed CWIST and the cycle is reported as failed.
+- A release that is checked out but was never recorded as built (an
+  interrupted update, a manual `git pull`) is built on the next cycle.
 - Homebrew install cleanup is disabled by the daemon so its package manager
   does not automatically remove the previous CWIST installation.
 
