@@ -38,7 +38,9 @@ for arg in "$@"; do
             [ "$arg" = "CWIST_PREFIX=$MOCK_ROOT/homebrew/opt/cwist" ] || exit 9
             ;;
         fly_board.new)
-            printf 'new-flyboard\n' > fly_board.new
+            if [ -f "$MOCK_ROOT/site-script" ]; then cp "$MOCK_ROOT/site-script" fly_board.new
+            else printf 'new-flyboard\n' > fly_board.new
+            fi
             chmod +x fly_board.new
             ;;
         fly-autoupdate.new)
@@ -235,5 +237,89 @@ rm "$TMP/brew-outdated"
 grep -q '^make ' "$TMP/commands.log"
 grep -q '^last=v0.0.8$' "$NODE/data/.autoupdate.state"
 printf 'PASS: a failed release is retried once CWIST changes\n'
+
+request_sync() { printf 'from=test\n' > "$NODE/data/.autoupdate.sync"; }
+same_commit() { [ "$(git -C "$NODE" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)" ]; }
+
+# A node with edits, its own commit, its own settings and an untracked file in
+# the way of a new upstream one.
+cd "$WORK"
+printf 'upstream\n' > added.txt
+git add added.txt
+publish v0.0.9
+printf 'edited\n' >> "$NODE/tracked.txt"
+git -C "$NODE" commit -q -am 'local commit'
+local_head=$(git -C "$NODE" rev-parse HEAD)
+printf 'dirty\n' >> "$NODE/tracked.txt"
+printf 'mine\n' > "$NODE/added.txt"
+printf 'my-theme\n' > "$NODE/blog.settings"
+run_daemon
+[ "$(git -C "$NODE" rev-parse HEAD)" = "$local_head" ]
+! grep -q '^make ' "$TMP/commands.log"
+request_sync
+run_daemon
+same_commit
+grep -q '^make ' "$TMP/commands.log"
+[ "$(cat "$NODE/tracked.txt")" = v0.0.9 ]
+[ "$(cat "$NODE/added.txt")" = upstream ]
+[ "$(cat "$NODE/blog.settings")" = my-theme ]
+[ ! -e "$NODE/data/.autoupdate.sync" ]
+grep -q '^last=v0.0.9$' "$NODE/data/.autoupdate.state"
+set -- "$NODE"/data/.autoupdate.backup/*
+grep -q '^dirty$' "$1/tracked.txt"
+[ "$(cat "$1/added.txt")" = mine ]
+[ "$(git -C "$NODE" for-each-ref --format='%(objectname)' refs/flyboard-backup)" = "$local_head" ]
+printf 'PASS: a sync request aligns a diverged node and keeps settings and backups\n'
+
+: > "$TMP/commands.log"
+request_sync
+run_daemon
+! grep -q '^make ' "$TMP/commands.log"
+[ ! -e "$NODE/data/.autoupdate.sync" ]
+printf 'PASS: a sync request on an aligned node does nothing\n'
+
+cat > "$TMP/site-script" <<'EOF'
+#!/bin/sh
+printf 'site %s\n' "$*" >> "$MOCK_ROOT/commands.log"
+EOF
+chmod +x "$TMP/site-script"
+printf 'nodes=a,b\n' > "$NODE/flywire.settings"
+mkdir -p "$WORK/public/js"
+printf 'min\n' > "$WORK/public/js/app.min.js"
+git -C "$WORK" add public
+publish v0.0.10
+run_daemon
+[ "$(grep -c '^site --flywire-sync$' "$TMP/commands.log")" = 1 ]
+: > "$TMP/commands.log"
+printf 'dirty\n' >> "$NODE/tracked.txt"
+request_sync
+run_daemon
+grep -q '^make ' "$TMP/commands.log"
+! grep -q '^site ' "$TMP/commands.log"
+[ "$(cat "$NODE/tracked.txt")" = v0.0.10 ]
+printf 'PASS: a new release is announced to the peers exactly once\n'
+
+printf 'rebuilt here\n' > "$NODE/public/js/app.min.js"
+printf 'min2\n' > "$WORK/public/js/app.min.js"
+publish v0.0.11
+run_daemon
+same_commit
+[ "$(cat "$NODE/public/js/app.min.js")" = min2 ]
+printf 'PASS: files rewritten by make do not block a release\n'
+
+# The waiting daemon reacts to a request at once, not at the next interval.
+publish v0.0.12
+printf 'dirty\n' >> "$NODE/tracked.txt"
+rm "$TMP/site-script"
+( sleep 4; request_sync ) &
+set +e
+PATH="$BIN:/usr/bin:/bin" FLY_AUTOUPDATE_ROOT="$NODE" FLY_AUTOUPDATE_SERVICE=flyboard-test.service \
+FLY_AUTOUPDATE_BREW="$BIN/brew" FLY_AUTOUPDATE_BREW_USER= FLY_AUTOUPDATE_RELEASE_URL="file://$RELEASE_JSON" \
+FLY_AUTOUPDATE_HEALTH_URL= SELF_EXEC_TEST=1 timeout 20 "$DAEMON" >> "$TMP/daemon.log" 2>&1
+set -e
+wait
+same_commit
+grep -q '^last=v0.0.12$' "$NODE/data/.autoupdate.state"
+printf 'PASS: a waiting updater reacts to a sync request\n'
 
 printf 'autoupdate integration tests passed\n'

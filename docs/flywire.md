@@ -183,6 +183,31 @@ Every site serves `GET /flywire/status` (token) and polls its peers every
   dropped from its journal when it rejoins, with a WARN naming the seqs;
   their table changes stay only on that site.
 
+## Aligning every node after a deployment
+
+When `fly-autoupdate` has put a new release live on one node, it runs
+
+```
+./fly_board --flywire-sync
+```
+
+which asks every other node in `nodes=` to align itself. Run the same command
+by hand, on any node, to force it. A node that accepts the request
+
+1. brings its checkout to the latest published release, **discarding local
+   source edits and local commits** (see `docs/autoupdate.md` for the backups),
+   then builds, restarts and health-checks as for any update;
+2. scans for missing upload files at once and refetches them from its peers.
+
+Settings, databases, uploads, keys and certificates stay as they are.
+
+The request is `POST /flywire/sync`: AES-256-GCM with a key derived from the
+shared `token=`, bound to one receiving node, valid for five minutes and
+accepted once, so node clocks must be roughly right. It carries no version or
+code; the receiver itself looks up the latest release. The command reports each
+node and exits 1 if one could not be reached, runs a fly.board older than
+v1.3.0 (`http=404`), or has no running `fly-autoupdate`.
+
 ## Optional anti-entropy union reconciliation
 
 Set `FLYWIRE_ANTI_ENTROPY=1` in the environment of every failover-cluster

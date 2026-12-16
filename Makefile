@@ -254,6 +254,7 @@ SRCS := src/main.c \
         src/engine/flywire.c \
         src/engine/flywire_cluster.c \
         src/engine/flywire_status.c \
+        src/engine/flywire_sync.c \
         src/engine/forkgate.c \
         src/engine/refresh.c \
         src/engine/community.c \
@@ -487,6 +488,13 @@ tests/test_flywire_fetch: tests/test_flywire_fetch.c $(SERVER_OBJS) $(MD4C_LIB) 
 check-flywire-fetch: tests/test_flywire_fetch
 	cd "$$(mktemp -d)" && $(CURDIR)/tests/test_flywire_fetch
 
+tests/test_flywire_sync: tests/test_flywire_sync.c $(SERVER_OBJS) $(MD4C_LIB) $(LIBMAGIC_A)
+	$(CC) $(CFLAGS) -o $@ $< $(SERVER_OBJS) $(LDFLAGS) $(LIBS)
+
+.PHONY: check-flywire-sync
+check-flywire-sync: tests/test_flywire_sync
+	cd "$$(mktemp -d)" && $(CURDIR)/tests/test_flywire_sync
+
 tests/test_post_lock: tests/test_post_lock.c $(SERVER_OBJS) $(MD4C_LIB) $(LIBMAGIC_A)
 	$(CC) $(CFLAGS) -o $@ $< $(SERVER_OBJS) $(LDFLAGS) $(LIBS)
 
@@ -661,7 +669,7 @@ check-autoupdate: fly-autoupdate tests/test_autoupdate
 	./tests/test_autoupdate
 	sh tests/test_autoupdate.sh ./fly-autoupdate
 
-test: check-utils check-tasfa-compression check-tasfa-endpoint check-render check-multipart check-tasfa-finalize check-flywire-profile check-flywire-status check-flywire-fetch check-file-attachment-security check-local-admin check-community check-audit check-traffic-guard check-notifications check-sqlite-partition-poc check-privacy-rights check-realtime check-realtime-http check-realtime-nats check-acme-cluster check-autoupdate $(TARGET)
+test: check-utils check-tasfa-compression check-tasfa-endpoint check-render check-multipart check-tasfa-finalize check-flywire-profile check-flywire-status check-flywire-fetch check-flywire-sync check-file-attachment-security check-local-admin check-community check-audit check-traffic-guard check-notifications check-sqlite-partition-poc check-privacy-rights check-realtime check-realtime-http check-realtime-nats check-acme-cluster check-autoupdate $(TARGET)
 	./tools/smoke_test.sh
 
 clean:

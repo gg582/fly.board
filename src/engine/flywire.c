@@ -4,6 +4,7 @@
 #include "engine/flywire_cluster.h"
 #include "engine/flywire_anti_entropy.h"
 #include "engine/flywire_status.h"
+#include "engine/flywire_sync.h"
 #include "engine/forkgate.h"
 #include "auth/auth.h"
 #include "db/db.h"
@@ -1552,7 +1553,7 @@ static long long g_last_scan = 0;
  * fork gate, with an open main connection. Only the supervisor's FlyWire
  * thread calls this, so the scan state needs no lock. */
 static bool flywire_missing_scan_due(void) {
-    return !g_scanned_once ||
+    return !g_scanned_once || access(FLYWIRE_RESCAN_PATH, F_OK) == 0 ||
            flywire_monotonic_seconds() - g_last_scan >= flywire_file_scan_seconds() ||
            (g_scan_overflowed && flywire_pending_file_count() == 0);
 }
@@ -1560,6 +1561,7 @@ static bool flywire_missing_scan_due(void) {
 static void flywire_maybe_scan_missing(sqlite3 *conn) {
     long long now = flywire_monotonic_seconds();
     if (!flywire_missing_scan_due()) return;
+    if (unlink(FLYWIRE_RESCAN_PATH) == 0) g_scan_cursor = 0; /* a peer asked for a full scan */
     g_scan_overflowed = flywire_queue_bad_files(conn);
     flywire_queue_missing_profiles(conn);
     g_scanned_once = true;

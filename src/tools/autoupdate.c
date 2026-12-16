@@ -33,6 +33,7 @@ typedef struct {
     char health_url[512];
     char state_path[PATH_MAX];
     char status_path[PATH_MAX];
+    char sync_path[PATH_MAX];
     char lock_path[PATH_MAX];
     int interval;
     int jobs;
@@ -331,33 +332,179 @@ static bool autoupdate_instance_path(const char *path) {
     return !strncmp(path, "data/.compress/", 15);
 }
 
-static bool autoupdate_source_changes(const autoupdate_config *cfg) {
-    char changes[OUTPUT_SIZE];
-    char *args[] = {"diff", "--name-only", "HEAD", "--", NULL};
-    if (autoupdate_git_output(cfg->root, args, changes, sizeof(changes)) != 0) return true;
-    char *save = NULL;
-    for (char *line = strtok_r(changes, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-        if (!autoupdate_instance_path(line)) {
-            autoupdate_log("tracked source change blocks the update: %s", line);
-            return true;
+/* Tracked files that `make` rewrites on the node. They are not edits: leaving
+ * them would block every later release. */
+static bool autoupdate_generated_path(const char *path) {
+    size_t n = strlen(path);
+    return (!strncmp(path, "public/js/", 10) && n > 7 && !strcmp(path + n - 7, ".min.js")) ||
+           !strcmp(path, "public/css/google-fonts.css") || !strcmp(path, "public/css/pretendard.css") ||
+           !strcmp(path, "public/css/d2coding.css");
+}
+
+/* Run git and return its NUL-separated path list (caller frees), or NULL.
+ * The list ends with an empty string. */
+static char *autoupdate_git_paths(const char *root, char *const args[]) {
+    char tmpl[] = "/tmp/fly-autoupdate.XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return NULL;
+    unlink(tmpl);
+    char *argv[16] = {"git", "-C", (char *)root};
+    size_t n = 3;
+    for (size_t i = 0; args[i] && n + 1 < sizeof(argv) / sizeof(argv[0]); i++) argv[n++] = args[i];
+    argv[n] = NULL;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO);
+    pid_t pid;
+    int rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    struct stat st;
+    char *out = NULL;
+    if (rc == 0 && autoupdate_wait(pid) == 0 && fstat(fd, &st) == 0 &&
+        (out = calloc(1, (size_t)st.st_size + 2)) != NULL) {
+        size_t used = 0;
+        while (used < (size_t)st.st_size) {
+            ssize_t got = pread(fd, out + used, (size_t)st.st_size - used, (off_t)used);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            used += (size_t)got;
+        }
+        if (used != (size_t)st.st_size) {
+            free(out);
+            out = NULL;
         }
     }
-    return false;
+    close(fd);
+    return out;
+}
+
+/* Content changes inside submodules (their build output) are not ours. */
+static char *autoupdate_changed_paths(const autoupdate_config *cfg) {
+    char *args[] = {"diff", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", "HEAD", "--", NULL};
+    return autoupdate_git_paths(cfg->root, args);
+}
+
+static void autoupdate_restore_generated(const autoupdate_config *cfg) {
+    char *changes = autoupdate_changed_paths(cfg);
+    if (!changes) return;
+    for (char *p = changes; *p; p += strlen(p) + 1) {
+        if (!autoupdate_generated_path(p)) continue;
+        char *restore[] = {"checkout", "-q", "HEAD", "--", p, NULL};
+        autoupdate_git(cfg->root, restore);
+    }
+    free(changes);
+}
+
+static bool autoupdate_source_changes(const autoupdate_config *cfg, bool quiet) {
+    char *changes = autoupdate_changed_paths(cfg);
+    if (!changes) return true;
+    bool found = false;
+    for (char *p = changes; *p && !found; p += strlen(p) + 1) {
+        if (autoupdate_instance_path(p)) continue;
+        found = true;
+        if (!quiet) autoupdate_log("tracked source change blocks the update: %s", p);
+    }
+    free(changes);
+    return found;
+}
+
+/* ---- Forced alignment (a FlyWire peer sent a sync request) ---- */
+
+/* Copy ROOT/rel to DIR/rel, creating directories. Anything but a regular file
+ * (a deleted file, a submodule, a symlink) has nothing to keep: success. */
+static int autoupdate_copy_tree_file(const char *from_root, const char *to_root, const char *rel) {
+    char src[PATH_MAX], dst[PATH_MAX];
+    if (autoupdate_path(src, sizeof(src), from_root, rel) != 0 ||
+        autoupdate_path(dst, sizeof(dst), to_root, rel) != 0) return -1;
+    struct stat st;
+    if (lstat(src, &st) != 0) return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+    if (!S_ISREG(st.st_mode)) return 0;
+    for (char *p = dst + strlen(to_root) + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(dst, 0700) != 0 && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    return autoupdate_copy(src, dst);
+}
+
+/* This node's own state: put back after the reset. */
+static bool autoupdate_keep_path(const char *path) {
+    return (autoupdate_instance_path(path) || !strncmp(path, "data/", 5) ||
+            !strncmp(path, "public/uploads/", 15) || !strncmp(path, "public/profile/", 15)) &&
+           strncmp(path, "data/.compress/", 15) != 0;
+}
+
+/* Make the checkout equal to @p target, whatever was changed here. Local
+ * commits stay reachable under refs/flyboard-backup/<time>, and every file the
+ * reset would overwrite or delete is copied to data/.autoupdate.backup/<time>/
+ * first; if that fails, nothing is reset. */
+static int autoupdate_align(const autoupdate_config *cfg, const char *head, const char *target) {
+    char stamp[32], base[PATH_MAX], dir[PATH_MAX], ref[64];
+    snprintf(stamp, sizeof(stamp), "%lld", (long long)time(NULL));
+    snprintf(ref, sizeof(ref), "refs/flyboard-backup/%s", stamp);
+    if (autoupdate_path(base, sizeof(base), cfg->root, "data/.autoupdate.backup") != 0 ||
+        autoupdate_path(dir, sizeof(dir), base, stamp) != 0 ||
+        (mkdir(base, 0700) != 0 && errno != EEXIST) || (mkdir(dir, 0700) != 0 && errno != EEXIST)) {
+        autoupdate_log("cannot create the backup directory; local files were not reset");
+        return -1;
+    }
+    char *changed_args[] = {"diff", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", "HEAD", "--", NULL};
+    /* Files that differ between the two commits: settings committed here,
+     * untracked files in the way of new ones, files removed upstream. */
+    char *moved_args[] = {"diff", "-z", "--name-only", "--no-renames",
+                          (char *)head, (char *)target, "--", NULL};
+    char *lists[2] = {autoupdate_git_paths(cfg->root, changed_args), autoupdate_git_paths(cfg->root, moved_args)};
+    char *backup_ref[] = {"update-ref", ref, (char *)head, NULL};
+    char *reset[] = {"reset", "-q", "--hard", (char *)target, NULL};
+    int rc = lists[0] && lists[1] && autoupdate_git(cfg->root, backup_ref) == 0 ? 0 : -1;
+    for (int i = 0; i < 2 && rc == 0; i++) {
+        for (char *p = lists[i]; *p && rc == 0; p += strlen(p) + 1) {
+            if (strncmp(p, "data/.compress/", 15) != 0) rc = autoupdate_copy_tree_file(cfg->root, dir, p);
+        }
+    }
+    if (rc != 0) {
+        autoupdate_log("cannot back up the local changes; nothing was reset");
+    } else {
+        rc = autoupdate_git(cfg->root, reset) == 0 ? 0 : -1;
+        if (rc != 0) autoupdate_log("git reset to the release failed; local copies are in %s", dir);
+        /* Also after a failed reset: settings must never stay lost. */
+        for (int i = 0; i < 2; i++) {
+            for (char *p = lists[i]; *p; p += strlen(p) + 1) {
+                char cached[PATH_MAX];
+                if (autoupdate_keep_path(p)) {
+                    if (autoupdate_copy_tree_file(dir, cfg->root, p) != 0) {
+                        autoupdate_log("cannot put back %s; its copy is in %s", p, dir);
+                        rc = -1;
+                    }
+                } else if (!strncmp(p, "data/.compress/", 15) &&
+                           autoupdate_path(cached, sizeof(cached), cfg->root, p) == 0) {
+                    /* The reset gave this cache a new timestamp but maybe old
+                     * contents. Without the file the site compresses afresh. */
+                    unlink(cached);
+                }
+            }
+        }
+    }
+    if (rc == 0) autoupdate_log("aligned with the release; previous local changes are in %s and %s", dir, ref);
+    free(lists[0]);
+    free(lists[1]);
+    return rc;
 }
 
 static int autoupdate_release(const autoupdate_config *cfg, autoupdate_state *state,
-                              char *release_tag, bool *changed, bool *blocked) {
+                              bool align, char *release_tag, bool *changed, bool *blocked) {
     *changed = false;
     *blocked = false;
     release_tag[0] = '\0';
     char *fetch_main[] = {"fetch", "--no-tags", "origin", "main", NULL};
     if (autoupdate_git(cfg->root, fetch_main) != 0 || autoupdate_latest_release(cfg, release_tag) != 0) return -1;
-    if (!strcmp(state->failed, release_tag)) {
+    if (!align && !strcmp(state->failed, release_tag)) {
         autoupdate_log("release %s is blocked after a failed health check", release_tag);
         *blocked = true;
         return 0;
     }
-    if (!strcmp(state->last, release_tag)) return 0;
+    if (!align && !strcmp(state->last, release_tag)) return 0;
     char *fetch_tag[] = {"fetch", "--no-tags", "origin", "tag", release_tag, NULL};
     if (autoupdate_git(cfg->root, fetch_tag) != 0) return -1;
     char tag_ref[TAG_SIZE + 16], head[128], released[128];
@@ -371,6 +518,24 @@ static int autoupdate_release(const autoupdate_config *cfg, autoupdate_state *st
         autoupdate_log("release %s is not on origin/main; refusing it", release_tag);
         *blocked = true;
         return 0;
+    }
+    autoupdate_restore_generated(cfg);
+    char *linear[] = {"merge-base", "--is-ancestor", head, released, NULL};
+    if (align) {
+        /* Newer commits that are on origin/main are not local changes. */
+        char *ahead[] = {"merge-base", "--is-ancestor", released, head, NULL};
+        char *upstream[] = {"merge-base", "--is-ancestor", head, "origin/main", NULL};
+        bool keep_head = autoupdate_git(cfg->root, ahead) == 0 && autoupdate_git(cfg->root, upstream) == 0;
+        if (autoupdate_source_changes(cfg, true) ||
+            (!keep_head && autoupdate_git(cfg->root, linear) != 0)) {
+            if (autoupdate_align(cfg, head, keep_head ? head : released) != 0) {
+                *blocked = true;
+                return 0;
+            }
+            *changed = true;
+            return 0;
+        }
+        if (!strcmp(state->last, release_tag) && strcmp(state->failed, release_tag) != 0) return 0;
     }
     if (!strcmp(head, released)) {
         /* The source is there but no build of it was recorded: an earlier
@@ -386,19 +551,18 @@ static int autoupdate_release(const autoupdate_config *cfg, autoupdate_state *st
         state->failed[0] = '\0';
         return autoupdate_state_save(cfg, state);
     }
-    if (autoupdate_source_changes(cfg)) {
+    if (autoupdate_source_changes(cfg, false)) {
         autoupdate_log("tracked source changes are present; refusing to overwrite them");
         *blocked = true;
         return 0;
     }
-    char *linear[] = {"merge-base", "--is-ancestor", head, released, NULL};
     if (autoupdate_git(cfg->root, linear) != 0) {
         autoupdate_log("release %s is not a fast-forward; local history is preserved", release_tag);
         *blocked = true;
         return 0;
     }
     char *merge[] = {"merge", "--ff-only", released, NULL};
-    if (autoupdate_git(cfg->root, merge) != 0) {
+    if (autoupdate_git(cfg->root, merge) != 0 && (!align || autoupdate_align(cfg, head, released) != 0)) {
         autoupdate_log("fast-forward to %s failed; no reset was attempted", release_tag);
         *blocked = true;
         return 0;
@@ -498,6 +662,30 @@ static int autoupdate_build_restart(const autoupdate_config *cfg, bool build_dae
     return 0;
 }
 
+/* After a release went live here, have the other FlyWire nodes align too.
+ * Sent once per release, or nodes would keep triggering each other. */
+static void autoupdate_announce(const autoupdate_config *cfg) {
+    char settings[PATH_MAX], site[PATH_MAX];
+    if (autoupdate_path(settings, sizeof(settings), cfg->root, "flywire.settings") != 0 ||
+        access(settings, R_OK) != 0 || autoupdate_path(site, sizeof(site), cfg->root, "fly_board") != 0) return;
+    char *sync[] = {site, "--flywire-sync", NULL};
+    fprintf(stderr, "[autoupdate] asking the other FlyWire nodes to align\n");
+    if (autoupdate_run(sync) != 0) fprintf(stderr, "[autoupdate] not every FlyWire node accepted the request\n");
+}
+
+typedef struct {
+    bool pending;
+    struct timespec seen; /* mtime of the last request noticed */
+} autoupdate_sync;
+
+/* True when a request newer than the last one noticed is waiting. */
+static bool autoupdate_sync_new(const autoupdate_config *cfg, const autoupdate_sync *sync, struct timespec *at) {
+    struct stat st;
+    if (lstat(cfg->sync_path, &st) != 0) return false;
+    *at = st.st_mtim;
+    return st.st_mtim.tv_sec != sync->seen.tv_sec || st.st_mtim.tv_nsec != sync->seen.tv_nsec;
+}
+
 static bool autoupdate_env_bool(const char *name, bool fallback) {
     const char *value = getenv(name);
     if (!value || !value[0]) return fallback;
@@ -550,6 +738,7 @@ int main(int argc, char **argv) {
         else
             snprintf(cfg.status_path, sizeof(cfg.status_path), "%.*s.status", (int)(sizeof(cfg.status_path) - 8), cfg.state_path);
     }
+    snprintf(cfg.sync_path, sizeof(cfg.sync_path), "%.*s.sync", (int)(strlen(cfg.status_path) - 7), cfg.status_path);
     const char *lock = getenv("FLY_AUTOUPDATE_LOCK");
     if (lock && lock[0]) snprintf(cfg.lock_path, sizeof(cfg.lock_path), "%s", lock);
     else autoupdate_path(cfg.lock_path, sizeof(cfg.lock_path), cfg.root, "data/.autoupdate.lock");
@@ -581,7 +770,14 @@ int main(int argc, char **argv) {
     autoupdate_state state;
     autoupdate_state_load(&cfg, &state);
     autoupdate_log("started (release-only fly.board, Homebrew CWIST)");
+    autoupdate_sync sync = {0};
     do {
+        struct timespec sync_at;
+        if (autoupdate_sync_new(&cfg, &sync, &sync_at)) {
+            sync.pending = true;
+            sync.seen = sync_at;
+            autoupdate_log("a FlyWire node asked for alignment with the latest release");
+        }
         bool cwist_changed = false, release_changed = false, blocked = false;
         bool cycle_ok = true;
         char release_tag[TAG_SIZE] = {0};
@@ -592,9 +788,13 @@ int main(int argc, char **argv) {
         /* A release that failed with the old CWIST may work with the new one. */
         if (cwist_changed) state.failed[0] = '\0';
         if (cfg.enable_flyboard) {
-            if (autoupdate_release(&cfg, &state, release_tag, &release_changed, &blocked) != 0) {
+            if (autoupdate_release(&cfg, &state, sync.pending, release_tag, &release_changed, &blocked) != 0) {
                 autoupdate_log("release check failed; local files were not reset");
                 cycle_ok = false;
+            } else if (sync.pending) {
+                /* Done with this request; one that arrived meanwhile stays. */
+                if (!autoupdate_sync_new(&cfg, &sync, &sync_at)) unlink(cfg.sync_path);
+                sync.pending = false;
             }
         }
         if (blocked) cycle_ok = false;
@@ -602,9 +802,11 @@ int main(int argc, char **argv) {
             bool self_updated = false;
             if (autoupdate_build_restart(&cfg, release_changed, &self_updated) == 0) {
                 if (release_changed) {
+                    bool first = strcmp(state.last, release_tag) != 0;
                     snprintf(state.last, TAG_SIZE, "%s", release_tag);
                     state.failed[0] = '\0';
                     if (autoupdate_state_save(&cfg, &state) != 0) autoupdate_log("cannot persist the updater state");
+                    else if (first) autoupdate_announce(&cfg);
                 }
                 if (self_updated && !cfg.once) {
                     char daemon[PATH_MAX];
@@ -631,7 +833,7 @@ int main(int argc, char **argv) {
             time_t deadline = time(NULL) + cfg.interval;
             while (!autoupdate_stop) {
                 time_t left = deadline - time(NULL);
-                if (left <= 0) break;
+                if (left <= 0 || autoupdate_sync_new(&cfg, &sync, &sync_at)) break;
                 sleep((unsigned int)left > 5 ? 5 : (unsigned int)left);
             }
         }

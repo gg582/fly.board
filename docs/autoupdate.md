@@ -14,7 +14,8 @@ one polling cycle, they share one build and restart.
 
 ## Preservation rules
 
-The updater never runs `git reset`, `git clean`, or a force push.
+The updater never runs `git clean` or a force push, and runs `git reset` only
+for a FlyWire sync request (below).
 
 - Source updates are fast-forward merges to the commit identified by the
   release tag. The tag must also be contained in `origin/main`.
@@ -22,6 +23,8 @@ The updater never runs `git reset`, `git clean`, or a force push.
   generated `data/.compress/` changes are allowed; Git still refuses any merge
   that would overwrite those changes. Untracked files are not removed, and a
   conflicting merge is allowed to fail without a reset.
+- Tracked files that `make` itself rewrites (`public/js/*.min.js`, the bundled
+  font CSS) are restored before the update; they do not count as edits.
 - Settings, databases, uploads, certificates, and secrets are not copied,
   rewritten, or deleted by the updater.
 - `fly_board.new` is built before the live executable is touched. The current
@@ -38,6 +41,21 @@ The updater never runs `git reset`, `git clean`, or a force push.
   interrupted update, a manual `git pull`) is built on the next cycle.
 - Homebrew install cleanup is disabled by the daemon so its package manager
   does not automatically remove the previous CWIST installation.
+
+## FlyWire sync requests
+
+A peer's sync request (`docs/flywire.md`) appears as `data/.autoupdate.sync`.
+The daemon then starts a cycle at once and makes the checkout equal to the
+latest release even if it has local edits, local commits, or a release marked
+as failed. Before anything is overwritten:
+
+- the old HEAD is kept as `refs/flyboard-backup/<time>`;
+- every file the reset would change is copied to
+  `data/.autoupdate.backup/<time>/`. If that fails, nothing is reset.
+
+Local settings are put back afterwards. Backups are never deleted
+automatically. A release that goes live on a node is announced to the other
+nodes once.
 
 ## Build and test
 
@@ -112,4 +130,5 @@ systemctl restart flyboard.service  # Use flyboard-replica.service on replicas.
 ```
 
 Fix the underlying build or health issue before clearing `failed=` from the
-state file. Never use a hard reset as a recovery shortcut.
+state file. Do not hard-reset by hand: use `./fly_board --flywire-sync` from
+another node, which keeps backups and settings.

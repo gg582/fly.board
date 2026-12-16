@@ -30,6 +30,7 @@
 #include "utils/post_schedule.h"
 #include "engine/warmup.h"
 #include "engine/flywire.h"
+#include "engine/flywire_sync.h"
 #include "utils/cache.h"
 #include "utils/reqshare.h"
 #include "utils/image_inline.h"
@@ -391,6 +392,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--flywire-status") == 0) {
         flywire_config_load("flywire.settings");
         return flywire_status_cli();
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--flywire-sync") == 0) {
+        flywire_config_load("flywire.settings");
+        return flywire_sync_cli();
     }
 
     if (argc > 1 && strcmp(argv[1], "--sweep-uploads") == 0) {

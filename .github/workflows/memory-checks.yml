@@ -313,7 +313,7 @@ jobs:
           EXTRA_CFLAGS: -I${{ github.workspace }}/third_party/libttak/include
 
       - name: Run FlyWire missing-file repair test
-        run: make check-flywire-fetch
+        run: make check-flywire-fetch check-flywire-sync check-autoupdate
         env:
           EXTRA_CFLAGS: -I${{ github.workspace }}/third_party/libttak/include
 
