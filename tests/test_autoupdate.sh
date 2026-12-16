@@ -19,6 +19,7 @@ cat > "$BIN/brew" <<'EOF'
 printf 'brew %s\n' "$*" >> "$MOCK_ROOT/commands.log"
 if [ "$1" = outdated ] && [ -f "$MOCK_ROOT/brew-broken" ]; then exit 1; fi
 case "$1" in
+    --cache) printf '%s/brew-cache\n' "$MOCK_ROOT" ;;
     --prefix) printf '%s/homebrew\n' "$MOCK_ROOT" ;;
     outdated) if [ -f "$MOCK_ROOT/brew-outdated" ]; then printf 'cwist (4.4.3) < 4.4.4\n'; exit 1; fi ;;
     list) printf 'cwist 4.4.4\n' ;;
@@ -321,5 +322,14 @@ wait
 same_commit
 grep -q '^last=v0.0.12$' "$NODE/data/.autoupdate.state"
 printf 'PASS: a waiting updater reacts to a sync request\n'
+
+CACHE="$TMP/brew-cache/downloads"
+mkdir -p "$CACHE"
+touch -d '2 days ago' "$CACHE/aa--cwist-4.4.3.tar.gz" "$CACHE/cc--curl-8.0.tar.gz"
+touch -d '1 day ago' "$CACHE/zz--cwist-4.4.4.tar.gz"
+touch "$CACHE/bb--cwist-4.5.tar.gz"
+run_daemon
+[ "$(ls "$CACHE" | tr '\n' ' ')" = 'bb--cwist-4.5.tar.gz cc--curl-8.0.tar.gz ' ]
+printf 'PASS: old CWIST source archives do not pile up\n'
 
 printf 'autoupdate integration tests passed\n'

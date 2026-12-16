@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -601,6 +602,40 @@ static int autoupdate_brew_command(const autoupdate_config *cfg, char *const arg
     return rc;
 }
 
+/* Homebrew keeps the source archive (~180 MB) of every CWIST version it ever
+ * downloaded, and cleanup is off so that the previous keg survives. On a small
+ * disk the archives alone fill it, and then neither builds nor FlyWire file
+ * downloads work. Keep only the newest archive. */
+static void autoupdate_prune_cwist_cache(const autoupdate_config *cfg) {
+    char cache[PATH_MAX], dir[PATH_MAX], newest[NAME_MAX + 1] = {0};
+    char *args[] = {"--cache", NULL};
+    if (autoupdate_brew_command(cfg, args, cache, sizeof(cache)) != 0 || cache[0] != '/' ||
+        autoupdate_path(dir, sizeof(dir), cache, "downloads") != 0) return;
+    struct timespec newest_at = {0};
+    /* First pass finds the newest archive, the second removes the others. */
+    for (int pass = 0; pass < 2; pass++) {
+        DIR *d = opendir(dir);
+        if (!d) return;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            size_t n = strlen(e->d_name);
+            struct stat st;
+            if (!strstr(e->d_name, "--cwist-") || n < 7 || strcmp(e->d_name + n - 7, ".tar.gz") != 0 ||
+                fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (pass == 0) {
+                if (!newest[0] || st.st_mtim.tv_sec > newest_at.tv_sec ||
+                    (st.st_mtim.tv_sec == newest_at.tv_sec && st.st_mtim.tv_nsec > newest_at.tv_nsec)) {
+                    newest_at = st.st_mtim;
+                    snprintf(newest, sizeof(newest), "%s", e->d_name);
+                }
+            } else if (strcmp(e->d_name, newest) != 0) {
+                unlinkat(dirfd(d), e->d_name, 0);
+            }
+        }
+        closedir(d);
+    }
+}
+
 static int autoupdate_cwist(const autoupdate_config *cfg, bool *changed) {
     *changed = false;
     if (!cfg->enable_cwist) return 0;
@@ -609,6 +644,7 @@ static int autoupdate_cwist(const autoupdate_config *cfg, bool *changed) {
         autoupdate_log("brew update failed; keeping the installed CWIST");
         return 0;
     }
+    autoupdate_prune_cwist_cache(cfg);
     char outdated[OUTPUT_SIZE];
     char *check[] = {"outdated", "--formula", "c4punks/cwist/cwist", NULL};
     int check_rc = autoupdate_brew_command(cfg, check, outdated, sizeof(outdated));

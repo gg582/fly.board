@@ -191,6 +191,9 @@ LDFLAGS := -L$(CWIST_PREFIX)/lib \
 # library path implicitly. Keep it searchable, and resolvable at run time.
 CWIST_BREW_ROOT := $(patsubst %/opt/cwist,%,$(filter %/opt/cwist,$(CWIST_PREFIX)))
 ifneq ($(CWIST_BREW_ROOT),)
+    # Their headers too: pkg-config finds them only with brew on PATH, which a
+    # systemd unit does not have. Searched last, so cwist's own copies win.
+    CFLAGS += -idirafter $(CWIST_BREW_ROOT)/include
     LDFLAGS += -L$(CWIST_BREW_ROOT)/lib -Wl,-rpath,$(CWIST_BREW_ROOT)/lib
 endif
 
