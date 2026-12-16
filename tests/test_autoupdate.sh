@@ -22,7 +22,8 @@ case "$1" in
     --cache) printf '%s/brew-cache\n' "$MOCK_ROOT" ;;
     --prefix) printf '%s/homebrew\n' "$MOCK_ROOT" ;;
     outdated) if [ -f "$MOCK_ROOT/brew-outdated" ]; then printf 'cwist (4.4.3) < 4.4.4\n'; exit 1; fi ;;
-    list) printf 'cwist 4.4.4\n' ;;
+    list) if [ -f "$MOCK_ROOT/old-kegs" ]; then printf 'cwist 4.4.4 4.4.3 4.4.2\n'; else printf 'cwist 4.4.4\n'; fi ;;
+    cleanup) rm -f "$MOCK_ROOT/old-kegs" ;;
 esac
 EOF
 cat > "$BIN/systemctl" <<'EOF'
@@ -331,5 +332,19 @@ touch "$CACHE/bb--cwist-4.5.tar.gz"
 run_daemon
 [ "$(ls "$CACHE" | tr '\n' ' ')" = 'bb--cwist-4.5.tar.gz cc--curl-8.0.tar.gz ' ]
 printf 'PASS: old CWIST source archives do not pile up\n'
+
+! grep -q '^brew cleanup' "$TMP/commands.log"
+touch "$TMP/old-kegs" "$TMP/brew-outdated" "$TMP/make-broken"
+: > "$TMP/commands.log"
+run_daemon
+! grep -q '^brew cleanup' "$TMP/commands.log"
+rm "$TMP/make-broken"
+run_daemon
+rm "$TMP/brew-outdated"
+[ "$(grep -E '^(brew cleanup|systemctl restart)' "$TMP/commands.log" | tail -2 | tr '\n' '|')" = \
+  'systemctl restart flyboard-test.service|brew cleanup c4punks/cwist/cwist|' ]
+run_daemon
+[ "$(grep -c '^brew cleanup' "$TMP/commands.log")" = 1 ]
+printf 'PASS: old CWIST versions are removed once the new build is healthy\n'
 
 printf 'autoupdate integration tests passed\n'

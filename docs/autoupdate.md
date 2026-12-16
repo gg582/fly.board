@@ -39,9 +39,10 @@ for a FlyWire sync request (below).
   built against the installed CWIST and the cycle is reported as failed.
 - A release that is checked out but was never recorded as built (an
   interrupted update, a manual `git pull`) is built on the next cycle.
-- Homebrew install cleanup is disabled by the daemon so its package manager
-  does not automatically remove the previous CWIST installation. Only the
-  newest downloaded CWIST source archive is kept in the Homebrew cache.
+- Only the newest CWIST is kept. After the new build has passed its health
+  check, older installed versions are removed with `brew cleanup`; older
+  downloaded source archives are removed on every cycle. `fly_board.prev`
+  links CWIST statically, so a rollback does not need them.
 
 ## FlyWire sync requests
 

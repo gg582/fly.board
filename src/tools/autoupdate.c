@@ -603,7 +603,7 @@ static int autoupdate_brew_command(const autoupdate_config *cfg, char *const arg
 }
 
 /* Homebrew keeps the source archive (~180 MB) of every CWIST version it ever
- * downloaded, and cleanup is off so that the previous keg survives. On a small
+ * downloaded, even when the build then fails. On a small
  * disk the archives alone fill it, and then neither builds nor FlyWire file
  * downloads work. Keep only the newest archive. */
 static void autoupdate_prune_cwist_cache(const autoupdate_config *cfg) {
@@ -634,6 +634,21 @@ static void autoupdate_prune_cwist_cache(const autoupdate_config *cfg) {
         }
         closedir(d);
     }
+}
+
+/* Keep only the newest installed CWIST. fly_board links it statically, so
+ * neither the running binary nor fly_board.prev needs an older keg. */
+static void autoupdate_remove_old_cwist(const autoupdate_config *cfg) {
+    char installed[OUTPUT_SIZE];
+    char *list[] = {"list", "--versions", "cwist", NULL};
+    if (!cfg->enable_cwist || autoupdate_brew_command(cfg, list, installed, sizeof(installed)) != 0) return;
+    /* "cwist 4.5 4.4.12": a second space means more than one version. */
+    char *first = strchr(installed, ' ');
+    if (!first || !strchr(first + 1, ' ')) return;
+    char *cleanup[] = {"cleanup", "c4punks/cwist/cwist", NULL};
+    fprintf(stderr, "[autoupdate] removing old CWIST versions (%s)\n", installed);
+    if (autoupdate_brew_command(cfg, cleanup, NULL, 0) != 0)
+        fprintf(stderr, "[autoupdate] brew cleanup failed; old CWIST versions stay\n");
 }
 
 static int autoupdate_cwist(const autoupdate_config *cfg, bool *changed) {
@@ -837,6 +852,7 @@ int main(int argc, char **argv) {
         if (!blocked && (cwist_changed || release_changed)) {
             bool self_updated = false;
             if (autoupdate_build_restart(&cfg, release_changed, &self_updated) == 0) {
+                autoupdate_remove_old_cwist(&cfg);
                 if (release_changed) {
                     bool first = strcmp(state.last, release_tag) != 0;
                     snprintf(state.last, TAG_SIZE, "%s", release_tag);
@@ -864,6 +880,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        else if (cycle_ok) autoupdate_remove_old_cwist(&cfg);
         autoupdate_status_save(&cfg, cycle_ok);
         if (!cfg.once) {
             time_t deadline = time(NULL) + cfg.interval;
