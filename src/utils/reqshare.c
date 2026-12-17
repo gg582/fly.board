@@ -124,25 +124,23 @@ cwist_sstring *reqshare_wait_or_start(const char *key, bool *leader) {
                 unlink_entry(prev, e);
                 break;
             }
-            /* Another request is in flight.  Wait for it, but wake up
-             * periodically to check whether the leader has exceeded its
-             * safety TTL. A stuck leader would otherwise block every later
-             * request for the same key indefinitely and eventually starve the
-             * worker pool on long-running servers.
+            /* Another request is in flight.  reqshare_finish() wakes us the
+             * moment it publishes; until then wait no longer than the
+             * leader's safety TTL. A stuck leader would otherwise block every
+             * later request for the same key indefinitely and eventually
+             * starve the worker pool on long-running servers.
              *
-             * The sleep happens with g_mutex RELEASED: only the cheap state
-             * recheck re-acquires it, so a slow leader for one key never
-             * holds the global mutex (and never convoys unrelated reqshare
-             * users or the write-dedup table) while a waiter sleeps.  The
-             * registration in e->waiters keeps the entry alive across the
-             * sleep exactly like the old cond_timedwait path. */
+             * pthread_cond_timedwait() releases g_mutex while it waits, so a
+             * slow leader for one key never convoys unrelated reqshare users
+             * or the write-dedup table.  The registration in e->waiters keeps
+             * the entry, and with it the condition variable, alive across the
+             * wait. */
             bool leader_timed_out = false;
             e->waiters++;
             for (;;) {
-                pthread_mutex_unlock(&g_mutex);
-                struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
-                nanosleep(&ts, NULL);
-                pthread_mutex_lock(&g_mutex);
+                /* The first second in which the TTL check below is true. */
+                struct timespec until = { .tv_sec = e->expires_at + 1, .tv_nsec = 0 };
+                pthread_cond_timedwait(&e->cond, &g_mutex, &until);
                 if (e->unlinked) break;
                 if (e->state != RS_IN_PROGRESS) break;
                 if (time(NULL) > e->expires_at) {

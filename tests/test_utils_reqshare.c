@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -41,6 +42,20 @@ static void *leader_thread(void *arg) {
     return NULL;
 }
 
+static long elapsed_ms(const struct timespec *since) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
+/* Waits behind the stuck leader main() registered. */
+static void *stuck_waiter_thread(void *arg) {
+    bool *leader = arg;
+    cwist_sstring *s = reqshare_wait_or_start("page:hung", leader);
+    if (s) cwist_sstring_destroy(s);
+    return NULL;
+}
+
 int main(void) {
     setenv("FLYBOARD_CACHE_MAX_MB", "8", 1);
     CHECK(reqshare_init(), "reqshare_init");
@@ -50,7 +65,10 @@ int main(void) {
     pthread_create(&t, NULL, leader_thread, NULL);
     usleep(50 * 1000); /* let the leader register before we join in */
     bool leader = true;
+    struct timespec joined;
+    clock_gettime(CLOCK_MONOTONIC, &joined);
     cwist_sstring *copy = reqshare_wait_or_start("page:home", &leader);
+    CHECK(elapsed_ms(&joined) < 600, "waiter wakes when the leader finishes");
     CHECK(copy != NULL && !leader, "waiter gets copy, not leader");
     CHECK(copy && copy->data && strcmp(copy->data, "RENDERED_HOME") == 0,
           "waiter receives leader result");
@@ -82,6 +100,18 @@ int main(void) {
     CHECK(copy != NULL && !leader && strcmp(copy->data, "RECOVERY") == 0,
           "superseding leader's result served");
     if (copy) cwist_sstring_destroy(copy);
+
+    /* a waiter already blocked behind a hung leader takes over after the TTL */
+    copy = reqshare_wait_or_start("page:hung", &leader);
+    CHECK(copy == NULL && leader, "hung-key first caller is leader");
+    bool took_over = false;
+    clock_gettime(CLOCK_MONOTONIC, &joined);
+    pthread_create(&t, NULL, stuck_waiter_thread, &took_over);
+    pthread_join(t, NULL);
+    long waited = elapsed_ms(&joined);
+    CHECK(took_over, "blocked waiter supersedes a hung leader");
+    CHECK(waited >= 4000 && waited < 8000, "blocked waiter waits for the TTL, no longer");
+    reqshare_finish("page:hung", NULL);
 
     CHECK(reqshare_try_start("refresh:timeout"), "background refresh starts without waiting");
     CHECK(!reqshare_try_start("refresh:timeout"), "duplicate background refresh is suppressed");
