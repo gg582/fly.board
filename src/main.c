@@ -358,6 +358,10 @@ int main(int argc, char **argv) {
      * are shepherded non-blocking there, so churn cannot park the accept
      * loop. The environment can still force the legacy pool path. */
     setenv("CWIST_C1M_MODE", "1", 0);
+    /* CWIST up to 4.5 coalesces HTTP/3 packets for UDP GSO without telling the
+     * kernel the segment size, so they leave as one oversized datagram and are
+     * lost: downloads crawl at ~120-440 KB/s. Export 0 to try GSO again. */
+    setenv("CWIST_H3_NO_GSO", "1", 0);
     signal(SIGPIPE, SIG_IGN);
     /* libcurl requires curl_global_init() to run once, before any thread
      * calls curl_easy_init(), and explicitly forbids relying on the
