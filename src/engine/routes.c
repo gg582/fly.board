@@ -215,7 +215,7 @@ void engine_routes_register(cwist_app *app) {
     engine_async_get(app, "/api/tags", handler_api_tags);
     engine_async_get(app, "/api/tag-graph", handler_api_tag_graph);
     engine_async_get(app, "/api/my-files", handler_api_my_files);
-    engine_async_post(app, "/api/translate", handler_api_translate);
+    engine_async_post_upstream(app, "/api/translate", handler_api_translate);
     engine_async_get(app, "/metrics", handler_api_metrics);
     engine_async_post(app, "/api/reports", handler_api_reports);
     engine_async_post(app, "/post/vote", handler_post_vote);

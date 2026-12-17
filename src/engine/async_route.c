@@ -40,7 +40,7 @@
 typedef struct fly_async_route {
     cwist_handler_func handler;
     bool cacheable; /* Anonymous GET replies may be kept in the route BDR. */
-    bool bulk;      /* Long disk-bound handler: runs on the bulk lane. */
+    struct fly_async_lane *lane;
 } fly_async_route;
 
 struct fly_async_job;
@@ -49,11 +49,13 @@ struct fly_async_job;
  * (TASFA chunk stores: a 32MB+ pwrite that blocks on writeback throttling)
  * get their own lane so they cannot occupy every request worker and park
  * light requests, the upload status/renegotiate polls among them, behind a
- * backlog of disk writes. */
+ * backlog of disk writes. Upstream routes (translation) wait on third-party
+ * APIs for seconds to minutes and are kept apart for the same reason. */
 typedef struct fly_async_lane {
     const char *name;
     const char *workers_env;
     size_t default_workers;
+    size_t max; /* Backlog cap, computed on first use. */
     pthread_mutex_t mtx;
     pthread_cond_t cond;
     struct fly_async_job *head;
@@ -92,6 +94,10 @@ static fly_async_lane g_lane_main = {
 };
 static fly_async_lane g_lane_bulk = {
     .name = "bulk", .workers_env = "FLY_BULK_WORKERS", .default_workers = 8,
+    .mtx = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER,
+};
+static fly_async_lane g_lane_upstream = {
+    .name = "upstream", .workers_env = "FLY_UPSTREAM_WORKERS", .default_workers = 8,
     .mtx = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER,
 };
 
@@ -162,24 +168,20 @@ static void log_if_slow(int64_t started_ms, cwist_http_request *req, cwist_http_
  * while the site still looks "up". Beyond the cap (with workers alive) new
  * requests are rejected with 503 + Retry-After instead of falling back to
  * inline execution on the reactor thread, which would stall every
- * connection that thread multiplexes. */
-static size_t queue_max(const fly_async_lane *lane) {
-    static size_t cached_main = 0;
-    static size_t cached_bulk = 0;
-    bool is_main = lane == &g_lane_main;
-    size_t *cached = is_main ? &cached_main : &cached_bulk;
-    if (*cached == 0) {
+ * connection that thread multiplexes. Called with lane->mtx held. */
+static size_t queue_max(fly_async_lane *lane) {
+    if (lane->max == 0) {
         size_t want = worker_count(lane) * 16;
         if (want < 64) want = 64;
         if (want > 8192) want = 8192;
-        if (is_main) {
+        if (lane == &g_lane_main) {
             const char *v = getenv("FLY_ASYNC_QUEUE_MAX");
             long parsed = (v && v[0]) ? strtol(v, NULL, 10) : 0;
             if (parsed >= 64 && parsed <= 65536) want = (size_t)parsed;
         }
-        *cached = want;
+        lane->max = want;
     }
-    return *cached;
+    return lane->max;
 }
 
 
@@ -326,42 +328,55 @@ static bool enqueue(fly_async_job *job) {
     return ok;
 }
 
+static bool is_http3(const cwist_http_request *req) {
+    return req->version && req->version->data && strcmp(req->version->data, "HTTP/3") == 0;
+}
+
+/* Only a cwist that brackets HTTP/3 handlers with cwist_async_h3_begin() can
+ * complete a deferred HTTP/3 stream; an older one answers an empty 200 at
+ * once and frees req/res under the worker. cwist has no version macro and
+ * nodes link whatever cwist is installed, so look for the symbol itself: the
+ * weak reference stays NULL when the linked library lacks it. */
+#ifdef __ELF__
+extern void cwist_async_h3_begin(void) __attribute__((weak));
+static bool http3_can_defer(void) { return cwist_async_h3_begin != NULL; }
+#else
+static bool http3_can_defer(void) { return false; }
+#endif
+
 /* cwist completes deferred exchanges on the HTTP/1.x reactor and pool paths,
- * TLS, and HTTP/2; HTTP/3 and in-memory dispatch have no completion path. */
+ * TLS, HTTP/2 and (see above) HTTP/3; in-memory dispatch has no completion
+ * path. */
 static bool can_defer(cwist_http_request *req) {
     /* handler_not_found re-dispatches HEAD as GET from inside cwist's error
      * path and touches res after the nested dispatch returns. */
     if (cwist_http_header_get(req->headers, "X-Fly-Head-Redispatch")) return false;
-    if (req->version && req->version->data && strcmp(req->version->data, "HTTP/3") == 0) return false;
+    if (is_http3(req)) return http3_can_defer();
     return req->h2_queue || req->https_conn || req->async_conn || req->client_fd >= 0;
+}
+
+static void run_inline(const fly_async_route *route, cwist_http_request *req,
+                       cwist_http_response *res) {
+    int64_t t0 = now_ms();
+    route->handler(req, res);
+    log_if_slow(t0, req, res, "inline");
 }
 
 static void dispatch(const fly_async_route *route, cwist_http_request *req,
                      cwist_http_response *res) {
     t_route_cacheable = route->cacheable;
-    if (!t_in_gate || t_pending) {
-        int64_t t0 = now_ms();
-        route->handler(req, res);
-        log_if_slow(t0, req, res, "inline");
+    /* Without a deferred completion path the handler can only run on this
+     * thread (the slow-request log flags it when such a run blocks). */
+    if (!t_in_gate || t_pending || !can_defer(req)) {
+        run_inline(route, req, res);
         return;
     }
-    /* HTTP/3 and in-memory dispatch have no deferred completion path: the
-     * handler can only run on this thread (the slow-request log flags it
-     * when such a run blocks). */
-    if (!can_defer(req)) {
-        int64_t t0 = now_ms();
-        route->handler(req, res);
-        log_if_slow(t0, req, res, "inline");
-        return;
-    }
-    fly_async_lane *lane = route->bulk ? &g_lane_bulk : &g_lane_main;
+    fly_async_lane *lane = route->lane;
     queue_state_t qs = queue_state(lane);
     if (qs == QUEUE_NO_WORKERS) {
         /* Worker threads could not start at all: keep serving inline
          * (degraded) rather than hard-down every route. */
-        int64_t t0 = now_ms();
-        route->handler(req, res);
-        log_if_slow(t0, req, res, "inline");
+        run_inline(route, req, res);
         return;
     }
     if (qs == QUEUE_FULL) {
@@ -376,7 +391,10 @@ static void dispatch(const fly_async_route *route, cwist_http_request *req,
     job->a = cwist_async_defer(req, res);
     if (!job->a) {
         free(job);
-        respond_busy(req, res, "defer failed");
+        /* cwist refuses to defer an HTTP/3 stream when its event loop has no
+         * completion queue; that loop has to answer inline. */
+        if (is_http3(req)) run_inline(route, req, res);
+        else respond_busy(req, res, "defer failed");
         return;
     }
     job->req = req;
@@ -399,7 +417,8 @@ static void async_trampoline(void *ctx, cwist_http_request *req, cwist_http_resp
 
 void engine_async_run(cwist_http_request *req, cwist_http_response *res,
                       cwist_handler_func handler, bool bulk) {
-    fly_async_route route = { .handler = handler, .cacheable = false, .bulk = bulk };
+    fly_async_route route = { .handler = handler, .cacheable = false,
+                              .lane = bulk ? &g_lane_bulk : &g_lane_main };
     dispatch(&route, req, res);
 }
 
@@ -479,18 +498,18 @@ void engine_async_init(cwist_app *app, cwist_middleware_func compress,
     cwist_app_use(app, async_gate);
 }
 
-static void *route_ctx(cwist_handler_func handler, bool cacheable, bool bulk) {
+static void *route_ctx(cwist_handler_func handler, bool cacheable, fly_async_lane *lane) {
     fly_async_route *route = malloc(sizeof(*route));
     if (!route) return NULL;
     route->handler = handler;
     route->cacheable = cacheable;
-    route->bulk = bulk;
+    route->lane = lane;
     return route;
 }
 
 static void register_get(cwist_app *app, const char *path, cwist_handler_func handler,
                          bool cacheable) {
-    void *ctx = route_ctx(handler, cacheable, false);
+    void *ctx = route_ctx(handler, cacheable, &g_lane_main);
     if (!ctx) {
         cwist_app_get(app, path, handler);
         return;
@@ -507,8 +526,8 @@ void engine_async_get_cached(cwist_app *app, const char *path, cwist_handler_fun
 }
 
 static void register_post(cwist_app *app, const char *path, cwist_handler_func handler,
-                          bool bulk) {
-    void *ctx = route_ctx(handler, false, bulk);
+                          fly_async_lane *lane) {
+    void *ctx = route_ctx(handler, false, lane);
     if (!ctx) {
         cwist_app_post(app, path, handler);
         return;
@@ -517,11 +536,15 @@ static void register_post(cwist_app *app, const char *path, cwist_handler_func h
 }
 
 void engine_async_post(cwist_app *app, const char *path, cwist_handler_func handler) {
-    register_post(app, path, handler, false);
+    register_post(app, path, handler, &g_lane_main);
 }
 
 void engine_async_post_bulk(cwist_app *app, const char *path, cwist_handler_func handler) {
-    register_post(app, path, handler, true);
+    register_post(app, path, handler, &g_lane_bulk);
+}
+
+void engine_async_post_upstream(cwist_app *app, const char *path, cwist_handler_func handler) {
+    register_post(app, path, handler, &g_lane_upstream);
 }
 
 void engine_async_set_hit_hook(engine_async_hit_func hook) {

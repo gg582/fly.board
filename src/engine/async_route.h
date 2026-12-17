@@ -19,8 +19,9 @@ void engine_async_init(cwist_app *app, cwist_middleware_func compress,
 
 /* Route registration: the handler runs on a request worker thread and the
  * connection's reactor/pool thread is released while it does. Falls back to
- * inline execution where cwist cannot complete a deferred exchange (HTTP/3,
- * in-memory dispatch) or when the worker queue is full. */
+ * inline execution where cwist cannot complete a deferred exchange (in-memory
+ * dispatch, HTTP/3 on a cwist without deferral there); answers 503 when the
+ * worker queue is full. */
 void engine_async_get(cwist_app *app, const char *path, cwist_handler_func handler);
 /* Like engine_async_get(), and anonymous replies are kept in the route BDR
  * (engine/bdr.h) until content changes. Only for pages whose bytes depend on
@@ -31,6 +32,10 @@ void engine_async_post(cwist_app *app, const char *path, cwist_handler_func hand
  * default 8) for long disk-bound handlers, so a backlog of them never parks
  * the light routes queued on the main lane. */
 void engine_async_post_bulk(cwist_app *app, const char *path, cwist_handler_func handler);
+/* Like engine_async_post(), on a lane of its own (FLY_UPSTREAM_WORKERS,
+ * default 8) for handlers that wait on a third-party API, so a slow upstream
+ * never occupies the workers that render pages. */
+void engine_async_post_upstream(cwist_app *app, const char *path, cwist_handler_func handler);
 
 /* Run @p handler for the current request the way an async route would: on
  * a request worker (the bulk lane when @p bulk) once the middleware chain

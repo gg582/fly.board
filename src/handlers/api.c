@@ -295,13 +295,9 @@ void handler_api_translate(cwist_http_request *req, cwist_http_response *res) {
     const char *src_str = source->valuestring;
     const char *tgt_str = target->valuestring;
     int success_count = 0;
+    bool called_upstream = false;
 
     for (int i = 0; i < count; i++) {
-        if (i > 0) {
-            /* space out upstream calls to stay under Google's per-IP rate limit */
-            struct timespec ts = {0, 100 * 1000 * 1000};
-            nanosleep(&ts, NULL);
-        }
         cJSON *chunk = cJSON_GetArrayItem(chunks, i);
         if (!chunk || !chunk->valuestring) {
             cJSON_AddItemToArray(out_array, cJSON_CreateString(""));
@@ -310,6 +306,12 @@ void handler_api_translate(cwist_http_request *req, cwist_http_response *res) {
         char *trans = translation_cache_get(req->db, src_str, tgt_str, chunk->valuestring);
         const char *provider = "cache";
         if (!trans) {
+            if (called_upstream) {
+                /* space out upstream calls to stay under Google's per-IP rate limit */
+                struct timespec ts = {0, 100 * 1000 * 1000};
+                nanosleep(&ts, NULL);
+            }
+            called_upstream = true;
             trans = translate_text_via_api(curl, chunk->valuestring, src_str, tgt_str);
             provider = "google";
         }
