@@ -257,7 +257,7 @@ Personal data export and account ghosting are documented in
 | `DEBUG` | - | Any value enables verbose CWIST/FLY logging (src/core/log.c) |
 | `MV_DEBUG` | - | Debug flag in the media preview path |
 | `CWIST_C1M_MODE` | `1` (set by the app itself) | Event-driven C1M reactor; set `0` to force the legacy thread-pool path |
-| `CWIST_H3_NO_GSO` | `1` (set by the app itself) | Sends HTTP/3 packets without UDP GSO, whose CWIST 4.5 implementation loses packets and makes downloads crawl; set `0` to use GSO |
+| `CWIST_H3_NO_GSO` | - | `1` sends HTTP/3 packets without UDP GSO. Needed with CWIST older than 4.6.2, whose GSO loses packets and makes downloads crawl |
 | `NATS_URL` | - | e.g. `nats://localhost:4222`; enables the NATS messaging gateway |
 | `FLY_EXPORT_DIR` | `data/exports` | Short-lived personal export state and archive directory |
 | `FLY_EXPORT_TTL_SECONDS` | `900` | Personal export lifetime, clamped to 60–3600 seconds |
