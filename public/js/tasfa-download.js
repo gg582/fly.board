@@ -39,6 +39,7 @@
     var objectUrls = new WeakMap();
     var videoPlayerModule = null;
     var TASFA_CHUNK_FAIL_FALLBACK_THRESHOLD = 10;
+    var TASFA_SESSION_RENEWAL_LIMIT = 8;
 
     /* Concurrency guard for direct image loads.
        On high-RTT links each image occupies a connection slot for much longer;
@@ -636,6 +637,35 @@
         });
     }
 
+    /* A download session lives on the node that answered the handshake. When
+       DNS hands the browser another node mid-transfer (or the session
+       expires), chunks get 404/410 although the file is fine: shake hands
+       again and go on from the chunks already received. */
+    function isLostSessionError(error) {
+        return !!error && (error.status === 404 || error.status === 410);
+    }
+
+    function createSessionRenewer(baseUrl) {
+        var pending = null;
+        var renewals = 0;
+        return function(session) {
+            if (pending) return pending;
+            if (renewals >= TASFA_SESSION_RENEWAL_LIMIT) return Promise.reject(new Error('tasfa_fallback_needed'));
+            renewals += 1;
+            pending = fetchDownloadSession(baseUrl, {
+                timeoutMs: mediaHandshakeTimeoutMs(),
+                chunkSize: session.chunkSize
+            }).then(function(next) {
+                if (next.totalSize !== session.totalSize || next.chunkSize !== session.chunkSize ||
+                    next.chunkCount !== session.chunkCount) {
+                    throw new Error('tasfa_fallback_needed');
+                }
+                return next;
+            }).finally(function() { pending = null; });
+            return pending;
+        };
+    }
+
     /* Warm only the control-plane session on deliberate user intent. Media
        payload always uses encrypted TASFA chunks and progressive streaming. */
     function warmMediaSession(baseUrl) {
@@ -847,7 +877,9 @@
                     if (xhr.status < 200 || xhr.status >= 300) {
                         /* Fatal, non-retryable server statuses must trigger direct fallback immediately */
                         if (xhr.status === 400 || xhr.status === 403 || xhr.status === 404 || xhr.status === 410) {
-                            reject(new Error('tasfa_fallback_needed'));
+                            var fatal = new Error('tasfa_fallback_needed');
+                            fatal.status = xhr.status;
+                            reject(fatal);
                         } else if (retries + attemptCount >= TASFA_CHUNK_FAIL_FALLBACK_THRESHOLD) {
                             reject(new Error('tasfa_fallback_needed'));
                         } else {
@@ -1015,6 +1047,7 @@
             var inflight = new Array(session.chunkCount).fill(0);
             var retryCounts = new Array(session.chunkCount).fill(0);
             var activeFetches = 0;
+            var renewSession = createSessionRenewer(baseUrl);
             for (var i = 0; i < session.chunkCount; i++) pending.push(i);
 
             function claimSpan() {
@@ -1056,8 +1089,9 @@
                         break;
                     }
                     activeFetches += 1;
+                    var usedSession = session;
                     try {
-                        var received = await fetchChunk(baseUrl, session, parts, claim.idx, claim.span);
+                        var received = await fetchChunk(baseUrl, usedSession, parts, claim.idx, claim.span);
                         releaseSpan(claim.idx, claim.span);
                         activeFetches = Math.max(0, activeFetches - 1);
                         tuneDownloadSuccess(session, received.bytes || 0, received.durationMs || 0);
@@ -1077,6 +1111,20 @@
                     } catch (e) {
                         releaseSpan(claim.idx, claim.span);
                         activeFetches = Math.max(0, activeFetches - 1);
+                        if (isLostSessionError(e)) {
+                            var resumed = session !== usedSession;
+                            if (!resumed) {
+                                try {
+                                    var renewed = await renewSession(usedSession);
+                                    if (session === usedSession) session = renewed;
+                                    resumed = true;
+                                } catch (renewError) {}
+                            }
+                            if (resumed) {
+                                for (var q = claim.span - 1; q >= 0; q--) pending.unshift(claim.idx + q);
+                                continue;
+                            }
+                        }
                         var msg = e && e.message ? e.message : 'network';
                         tuneDownloadFailure(session, msg.indexOf('timeout') !== -1 ? 'timeout' : 'network');
                         sharedState.consecutiveFailures = (sharedState.consecutiveFailures || 0) + 1;
@@ -1383,6 +1431,7 @@
         var attempts = new Array(session.chunkCount).fill(0);
         var activeFetches = 0;
         var streamError = null;
+        var renewSession = createSessionRenewer(baseUrl);
 
         function progressiveParallelLimit() {
             var limit = 4;
@@ -1418,7 +1467,8 @@
             inflight[index] = 1;
             activeFetches += 1;
             var idleTimeoutMs = readyFired ? DOWNLOAD_MEDIA_IDLE_TIMEOUT_MS : mediaInitialChunkTimeoutMs();
-            fetchChunk(baseUrl, session, parts, index, 1, 0, idleTimeoutMs).then(function(result) {
+            var usedSession = session;
+            fetchChunk(baseUrl, usedSession, parts, index, 1, 0, idleTimeoutMs).then(function(result) {
                 if (!bitmap[index]) {
                     bitmap[index] = 1;
                     fetchedChunks += 1;
@@ -1426,7 +1476,16 @@
                     retryAt[index] = 0;
                     tuneDownloadSuccess(session, result.bytes || chunkByteSize(session, index), result.durationMs || 0);
                 }
-            }).catch(function(e) {
+            }).catch(async function(e) {
+                if (isLostSessionError(e)) {
+                    /* Another chunk may have renewed the session already. */
+                    if (session !== usedSession) return;
+                    try {
+                        var renewed = await renewSession(usedSession);
+                        if (session === usedSession) session = renewed;
+                        return;
+                    } catch (renewError) {}
+                }
                 attempts[index] = (attempts[index] || 0) + 1;
                 var msg = e && e.message ? e.message : 'network';
                 if (!session.largeMedia || attempts[index] >= 2) {

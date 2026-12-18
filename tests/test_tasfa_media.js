@@ -351,6 +351,42 @@ function chunkXhrStub(chunkUrls, failureStatus = 0) {
     assert(fatalChunkUrls.every(url => url.includes('/chunk/')));
     assert.equal(findByTag(fatalChunkElement.parentNode, 'VIDEO'), null, 'fatal chunks must not enable native playback');
 
+    /* Another cluster node answers the chunks: it does not know the session. */
+    for (const withServiceWorker of [true, false]) {
+        const movedUrls = [];
+        const movedStream = [];
+        let movedHandshakes = 0;
+        let movedCompleted = 0;
+        const Inner = chunkXhrStub(movedUrls);
+        const movedWindow = install(async url => {
+            if (url.includes('/handshake')) {
+                const response = handshakeResponse();
+                const body = await response.json();
+                body.session_id = 'node-' + (++movedHandshakes);
+                return { ok: true, status: 200, json: async () => body };
+            }
+            if (url === '/file/download/complete') { movedCompleted++; return { ok: true, status: 200 }; }
+            throw new Error('unexpected non-TASFA fetch: ' + url);
+        }, {
+            XMLHttpRequest: class extends Inner {
+                send() {
+                    if (!this.url.includes('session_id=node-1&')) return super.send();
+                    movedUrls.push(this.url);
+                    setTimeout(() => { this.status = 404; this.response = null; this.onload(); }, 0);
+                }
+            },
+            serviceWorker: withServiceWorker ? serviceWorkerStub(movedStream) : undefined
+        });
+        const movedElement = mediaElement();
+        movedWindow.upgradeTasfaMedia(movedElement);
+        await waitFor(() => movedCompleted === 1, 'completion after the session moved to another node');
+        assert.equal(movedHandshakes, 2, 'concurrent lost-session chunks must share one new handshake');
+        assert.equal(movedElement.dataset.tasfaError, undefined, 'a lost session must not end playback');
+        if (withServiceWorker) {
+            assert.deepEqual(movedStream.map(chunk => chunk[0]), [1, 2], 'chunks must stay complete and in order');
+        }
+    }
+
     const silentSwChunkUrls = [];
     let silentPort = null;
     const silentServiceWorker = {
