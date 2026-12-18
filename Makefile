@@ -508,6 +508,13 @@ tests/test_file_attachment_security: tests/test_file_attachment_security.c $(SER
 check-file-attachment-security: tests/test_file_attachment_security
 	./tests/test_file_attachment_security
 
+tests/test_path_upload_security: tests/test_path_upload_security.c $(SERVER_OBJS) $(MD4C_LIB) $(LIBMAGIC_A)
+	$(CC) $(CFLAGS) -o $@ $< $(SERVER_OBJS) $(LDFLAGS) $(LIBS)
+
+.PHONY: check-path-upload-security
+check-path-upload-security: tests/test_path_upload_security
+	./tests/test_path_upload_security
+
 tests/test_local_admin: tests/test_local_admin.c $(SERVER_OBJS) $(MD4C_LIB) $(LIBMAGIC_A)
 	$(CC) $(CFLAGS) -o $@ $< $(SERVER_OBJS) $(LDFLAGS) $(LIBS)
 
@@ -672,7 +679,7 @@ check-autoupdate: fly-autoupdate tests/test_autoupdate
 	./tests/test_autoupdate
 	sh tests/test_autoupdate.sh ./fly-autoupdate
 
-test: check-utils check-tasfa-compression check-tasfa-endpoint check-render check-multipart check-tasfa-finalize check-flywire-profile check-flywire-status check-flywire-fetch check-flywire-sync check-file-attachment-security check-local-admin check-community check-audit check-traffic-guard check-notifications check-sqlite-partition-poc check-privacy-rights check-realtime check-realtime-http check-realtime-nats check-acme-cluster check-autoupdate $(TARGET)
+test: check-utils check-tasfa-compression check-tasfa-endpoint check-render check-multipart check-tasfa-finalize check-flywire-profile check-flywire-status check-flywire-fetch check-flywire-sync check-file-attachment-security check-path-upload-security check-local-admin check-community check-audit check-traffic-guard check-notifications check-sqlite-partition-poc check-privacy-rights check-realtime check-realtime-http check-realtime-nats check-acme-cluster check-autoupdate $(TARGET)
 	./tools/smoke_test.sh
 
 clean:

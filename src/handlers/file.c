@@ -502,7 +502,7 @@ static bool build_image_preview_variant(cwist_http_request *req, cJSON *file,
     const char *preview_path = (jpreview && jpreview->type == cJSON_String && jpreview->valuestring) ? jpreview->valuestring : "";
     int id = json_int(file, "id", 0);
 
-    if (!orig_path[0] || id <= 0) return false;
+    if (!orig_path[0] || id <= 0 || !is_safe_public_path(orig_path)) return false;
     if (!mime[0] || strcmp(mime, "application/octet-stream") == 0) {
         char detected_mime[128] = {0};
         if (mime_type_from_data(orig_path, detected_mime, sizeof(detected_mime))) {
@@ -680,14 +680,23 @@ static bool send_static_asset_webp_response(cwist_http_request *req, cwist_http_
 }
 
 static char *decode_upload_path_segment(const char *src) {
+    if (!src) return NULL;
     size_t len = strlen(src);
     char *out = (char *)cwist_alloc(len + 1);
     if (!out) return NULL;
     size_t j = 0;
     for (size_t i = 0; i < len; i++) {
-        if (src[i] == '%' && i + 2 < len && isxdigit((unsigned char)src[i + 1]) && isxdigit((unsigned char)src[i + 2])) {
+        if (src[i] == '%') {
+            if (i + 2 >= len || !isxdigit((unsigned char)src[i + 1]) || !isxdigit((unsigned char)src[i + 2])) {
+                cwist_free(out);
+                return NULL;
+            }
             unsigned int val = 0;
             sscanf(src + i + 1, "%2x", &val);
+            if (val == 0) {
+                cwist_free(out);
+                return NULL;
+            }
             out[j++] = (char)val;
             i += 2;
         } else {
@@ -699,9 +708,7 @@ static char *decode_upload_path_segment(const char *src) {
 }
 
 static bool is_safe_upload_name(const char *name) {
-    if (!name || !name[0]) return false;
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
-    return strchr(name, '/') == NULL && strchr(name, '\\') == NULL;
+    return is_safe_filename_segment(name);
 }
 
 static bool is_safe_upload_preview_name(const char *name) {
@@ -731,12 +738,7 @@ void handler_asset_img(cwist_http_request *req, cwist_http_response *res) {
     if (!encoded || !encoded[0]) { send_upload_not_found(res); return; }
 
     char *decoded = decode_upload_path_segment(encoded);
-    if (!decoded) {
-        res->status_code = CWIST_HTTP_INTERNAL_ERROR;
-        cwist_sstring_assign(res->body, "decode error");
-        return;
-    }
-    if (!is_safe_upload_name(decoded)) {
+    if (!decoded || !is_safe_upload_name(decoded)) {
         cwist_free(decoded);
         send_upload_not_found(res);
         return;
@@ -744,7 +746,7 @@ void handler_asset_img(cwist_http_request *req, cwist_http_response *res) {
 
     char path[PATH_MAX];
     int written = snprintf(path, sizeof(path), "public/img/%s", decoded);
-    if (written < 0 || written >= (int)sizeof(path)) {
+    if (written < 0 || written >= (int)sizeof(path) || !path_is_within_dir("public/img", path)) {
         cwist_free(decoded);
         send_upload_not_found(res);
         return;
@@ -765,8 +767,7 @@ void handler_asset_upload(cwist_http_request *req, cwist_http_response *res) {
 
     char *decoded = decode_upload_path_segment(encoded);
     if (!decoded) {
-        res->status_code = CWIST_HTTP_INTERNAL_ERROR;
-        cwist_sstring_assign(res->body, "decode error");
+        send_upload_not_found(res);
         return;
     }
     bool top_level_upload = is_safe_upload_name(decoded);
@@ -779,7 +780,7 @@ void handler_asset_upload(cwist_http_request *req, cwist_http_response *res) {
 
     char path[PATH_MAX];
     int written = snprintf(path, sizeof(path), "public/uploads/%s", decoded);
-    if (written < 0 || written >= (int)sizeof(path)) {
+    if (written < 0 || written >= (int)sizeof(path) || !path_is_within_dir("public/uploads", path)) {
         cwist_free(decoded);
         send_upload_not_found(res);
         return;
@@ -801,6 +802,17 @@ void handler_asset_upload(cwist_http_request *req, cwist_http_response *res) {
         return;
     }
 
+    /* Never render active browser markup/scripts (HTML, SVG, XML, JS) inline
+     * from user uploads, even for pre-existing files fetched via fallback. */
+    if (upload_mime_is_dangerous(response_mime) || upload_mime_is_dangerous(mime_type(decoded))) {
+        char safe_disp_name[256];
+        sanitize_content_disposition_filename(decoded, safe_disp_name, sizeof(safe_disp_name));
+        char disp[320];
+        snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", safe_disp_name);
+        cwist_http_header_add(&res->headers, "Content-Disposition", disp);
+        response_mime = "application/octet-stream";
+    }
+
     if (file_lock_for_path(req, path) == FILE_LOCK_DENIED ||
         !send_cached_file_response(req, res, path, response_mime, IMAGE_CACHE_CONTROL, NULL)) {
         cwist_free(decoded);
@@ -816,12 +828,7 @@ void handler_asset_profile_upload(cwist_http_request *req, cwist_http_response *
     if (!encoded || !encoded[0]) { send_upload_not_found(res); return; }
 
     char *decoded = decode_upload_path_segment(encoded);
-    if (!decoded) {
-        res->status_code = CWIST_HTTP_INTERNAL_ERROR;
-        cwist_sstring_assign(res->body, "decode error");
-        return;
-    }
-    if (!is_safe_upload_name(decoded)) {
+    if (!decoded || !is_safe_upload_name(decoded)) {
         cwist_free(decoded);
         send_upload_not_found(res);
         return;
@@ -836,7 +843,7 @@ void handler_asset_profile_upload(cwist_http_request *req, cwist_http_response *
 
     char path[PATH_MAX];
     int written = snprintf(path, sizeof(path), "public/profile/%s", decoded);
-    if (written < 0 || written >= (int)sizeof(path)) {
+    if (written < 0 || written >= (int)sizeof(path) || !path_is_within_dir("public/profile", path)) {
         cwist_free(decoded);
         send_upload_not_found(res);
         return;
@@ -844,7 +851,7 @@ void handler_asset_profile_upload(cwist_http_request *req, cwist_http_response *
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
         written = snprintf(path, sizeof(path), "public/uploads/%s", decoded);
-        if (written < 0 || written >= (int)sizeof(path)) {
+        if (written < 0 || written >= (int)sizeof(path) || !path_is_within_dir("public/uploads", path)) {
             cwist_free(decoded);
             send_upload_not_found(res);
             return;
@@ -1058,7 +1065,8 @@ void handler_file_download(cwist_http_request *req, cwist_http_response *res) {
     }
 
     struct stat st;
-    if (stat(resolved_path, &st) != 0 || st.st_size <= 0) {
+    if (!is_safe_public_path(resolved_path) || !path_is_within_dir("public/uploads", resolved_path) ||
+        stat(resolved_path, &st) != 0 || st.st_size <= 0) {
         cJSON_Delete(file);
         send_upload_not_found(res);
         return;
@@ -1165,8 +1173,17 @@ void handler_file_download(cwist_http_request *req, cwist_http_response *res) {
         }
     }
 
+    bool dangerous_mime = upload_mime_is_dangerous(mime) || upload_mime_is_dangerous(mime_type(filename));
+    if (dangerous_mime) {
+        mime = "application/octet-stream";
+        is_image = false;
+        is_media = false;
+    }
+
+    char safe_disp_name[256];
+    sanitize_content_disposition_filename(filename, safe_disp_name, sizeof(safe_disp_name));
     char disp[512];
-    snprintf(disp, sizeof(disp), "%s; filename=\"%s\"", (is_image || is_media) ? "inline" : "attachment", filename);
+    snprintf(disp, sizeof(disp), "%s; filename=\"%s\"", (is_image || is_media) ? "inline" : "attachment", safe_disp_name);
     cwist_http_header_add(&res->headers, "Content-Disposition", disp);
 
     if (!is_peer) db_file_increment_download(req->db, atoi(id_str));

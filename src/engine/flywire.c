@@ -158,14 +158,45 @@ const char *flywire_site_version(void) {
 
     struct stat st;
     if (stat(".git", &st) == 0) {
-        FILE *p = popen("git rev-parse --short HEAD", "r");
-        if (p) {
-            if (fgets(version, sizeof(version), p)) {
-                size_t n = strlen(version);
-                while (n > 0 && isspace((unsigned char)version[n - 1])) version[--n] = '\0';
+        int pfd[2];
+        if (pipe(pfd) == 0) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                close(pfd[0]);
+                if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(127);
+                close(pfd[1]);
+                int devnull = open("/dev/null", O_RDWR);
+                if (devnull >= 0) {
+                    dup2(devnull, STDIN_FILENO);
+                    dup2(devnull, STDERR_FILENO);
+                    if (devnull > STDERR_FILENO) close(devnull);
+                }
+                char *argv[] = {"git", "rev-parse", "--short", "HEAD", NULL};
+                execvp("git", argv);
+                _exit(127);
             }
-            pclose(p);
-            if (version[0]) return version;
+            close(pfd[1]);
+            if (pid > 0) {
+                size_t total = 0;
+                while (total + 1 < sizeof(version)) {
+                    ssize_t r = read(pfd[0], version + total, sizeof(version) - 1 - total);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) break;
+                    total += (size_t)r;
+                }
+                version[total] = '\0';
+                close(pfd[0]);
+                int status = 0;
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                    size_t n = strlen(version);
+                    while (n > 0 && isspace((unsigned char)version[n - 1])) version[--n] = '\0';
+                    if (version[0]) return version;
+                }
+                version[0] = '\0';
+            } else {
+                close(pfd[0]);
+            }
         }
     }
     snprintf(version, sizeof(version), "%s", "unknown");
@@ -741,8 +772,7 @@ bool flywire_profile_local_path(const char *profile_url, char *out, size_t out_s
     if (!profile_url || !out || out_size == 0 ||
         strncmp(profile_url, prefix, sizeof(prefix) - 1) != 0) return false;
     const char *name = profile_url + sizeof(prefix) - 1;
-    if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
-        strchr(name, '/') || strchr(name, '\\')) return false;
+    if (!is_safe_filename_segment(name)) return false;
     int written = snprintf(out, out_size, "public/profile/%s", name);
     return written >= 0 && (size_t)written < out_size;
 }
@@ -984,16 +1014,43 @@ static bool flywire_download_attempt(int entity_id, const char *source_path, con
  * This also lets a primary repair its own missing files from its peers.
  * Returns true when the asset is still incomplete but this call received
  * more of it, so the caller should come back for the rest. */
+static const char *flywire_allowed_download_base(const char *file_path) {
+    if (!file_path || !file_path[0] || file_path[0] == '/') return NULL;
+    for (const unsigned char *c = (const unsigned char *)file_path; *c; c++) {
+        if (*c == '\\' || *c < 0x20 || *c == 0x7f) return NULL;
+        if (*c == '.' && c[1] == '.') return NULL;
+    }
+    static const char *const bases[] = {
+        "public/uploads",
+        "public/profile",
+        "public/fonts",
+        "public/js",
+    };
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+        size_t blen = strlen(bases[i]);
+        if (strncmp(file_path, bases[i], blen) == 0 && file_path[blen] == '/' && file_path[blen + 1] != '\0') {
+            return bases[i];
+        }
+    }
+    return NULL;
+}
+
 static bool flywire_download_bytes(int entity_id, const char *source_path,
                                    const char *file_path, long long expected) {
     if (!source_path || !source_path[0] || !file_path || !file_path[0]) return false;
-    if (strstr(file_path, "..") || file_path[0] == '/') {
+    const char *base_dir = flywire_allowed_download_base(file_path);
+    if (!base_dir) {
         CWIST_LOG_ERROR("flywire: refusing unsafe file_path %s", file_path);
         return false;
     }
-    if (flywire_file_bytes_ok(file_path, expected)) return false;
+    if (!dir_ensure(base_dir)) return false;
     char part_path[PATH_MAX];
     if (snprintf(part_path, sizeof(part_path), "%s.part", file_path) >= (int)sizeof(part_path)) return false;
+    if (!path_is_within_dir(base_dir, file_path) || !path_is_within_dir(base_dir, part_path)) {
+        CWIST_LOG_ERROR("flywire: file_path escapes %s: %s", base_dir, file_path);
+        return false;
+    }
+    if (flywire_file_bytes_ok(file_path, expected)) return false;
 
     char dirs[PATH_MAX];
     snprintf(dirs, sizeof(dirs), "%s", file_path);
@@ -2180,9 +2237,9 @@ static bool flywire_set_special_modes(const char *modes) {
 }
 
 static bool flywire_appearance_safe_asset(const char *path) {
-    if (!path || strstr(path, "..")) return false;
+    if (!path || strstr(path, "..") || strchr(path, '\\')) return false;
     const char *slash = strrchr(path, '/');
-    if (!slash) return false;
+    if (!slash || !is_safe_filename_segment(slash + 1)) return false;
     char dir[64];
     size_t dl = (size_t)(slash - path);
     if (dl >= sizeof(dir)) return false;

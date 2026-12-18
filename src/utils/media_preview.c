@@ -9,8 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <limits.h>
 
 #include <pthread.h>
@@ -24,40 +27,29 @@
 #define CWIST_INTERCEPT_MALLOC
 #include <cwist/core/mem/intercept.h>
 
-static char *escape_shell_arg(const char *src) {
-    if (!src) return NULL;
-    size_t len = strlen(src);
-    char *escaped = (char *)cwist_alloc(len * 4 + 1);
-    if (!escaped) return NULL;
-    char *dst = escaped;
-    for (size_t i = 0; i < len; i++) {
-        if (src[i] == '\'') {
-            *dst++ = '\'';
-            *dst++ = '\\';
-            *dst++ = '\'';
-            *dst++ = '\'';
-        } else {
-            *dst++ = src[i];
-        }
-    }
-    *dst = '\0';
-    return escaped;
-}
-
 static bool validate_media_path(const char *path) {
     if (!path || !path[0]) return false;
     if (!is_safe_public_path(path)) return false;
-    const char *unsafe = ";'\"`|&<>(){}[]$\\\n\r";
-    if (strpbrk(path, unsafe)) return false;
-    return true;
+    static const char *const bases[] = {
+        "public/uploads",
+        "public/profile",
+        "public/img",
+        "public/media",
+        "data/tasfa",
+    };
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+        size_t len = strlen(bases[i]);
+        if (strncmp(path, bases[i], len) == 0 && path[len] == '/') {
+            return path_is_within_dir(bases[i], path);
+        }
+    }
+    return false;
 }
 
-/* Every ffmpeg/ffprobe spawn funnels through run_ffmpeg, but request
- * handlers call it synchronously.  A media-heavy page viewed by two clients
- * could otherwise fork a dozen ffmpeg processes at once and starve the whole
- * server.  Cap concurrent conversions (default 2, FLY_MEDIA_MAX_CONCURRENT
- * to tune); excess callers wait their turn here instead of competing for
- * CPU/IO. */
+/* Every ffmpeg spawn funnels through run_ffmpeg, which executes ffmpeg
+ * directly via fork()/execvp() without ever invoking a shell (/bin/sh).
+ * Cap concurrent conversions (default 2, FLY_MEDIA_MAX_CONCURRENT to tune)
+ * so media-heavy pages cannot starve request workers. */
 static sem_t g_ffmpeg_sem;
 static pthread_once_t g_ffmpeg_sem_once = PTHREAD_ONCE_INIT;
 
@@ -68,19 +60,42 @@ static void ffmpeg_sem_init(void) {
     sem_init(&g_ffmpeg_sem, 0, (unsigned)max_concurrent);
 }
 
-static bool run_ffmpeg(const char *cmd) {
+static bool run_ffmpeg(const char *const *ffmpeg_args) {
     pthread_once(&g_ffmpeg_sem_once, ffmpeg_sem_init);
-    char timeout_cmd[8192];
-    /* nice keeps a transcode from monopolizing a small box's CPU while
-     * request workers are runnable. */
-    snprintf(timeout_cmd, sizeof(timeout_cmd), "timeout 15 nice -n 10 %s", cmd);
+
+    char *argv[40];
+    size_t argc = 0;
+    argv[argc++] = "timeout";
+    argv[argc++] = "15";
+    argv[argc++] = "nice";
+    argv[argc++] = "-n";
+    argv[argc++] = "10";
+    argv[argc++] = "ffmpeg";
+    for (size_t i = 0; ffmpeg_args && ffmpeg_args[i]; i++) {
+        if (argc + 1 >= sizeof(argv) / sizeof(argv[0])) return false;
+        argv[argc++] = (char *)ffmpeg_args[i];
+    }
+    argv[argc] = NULL;
+
     sem_wait(&g_ffmpeg_sem);
-    FILE *fp = popen(timeout_cmd, "r");
-    if (!fp) {
+    pid_t pid = fork();
+    if (pid < 0) {
         sem_post(&g_ffmpeg_sem);
         return false;
     }
-    int status = pclose(fp);
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execvp("timeout", argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     sem_post(&g_ffmpeg_sem);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
@@ -162,16 +177,8 @@ void media_preview_dimensions_from_score(int score, int src_w, int src_h,
 
 bool generate_image_thumb(const char *src, const char *dst, int max_w, int max_h) {
     if (!src || !dst || max_w <= 0 || max_h <= 0) return false;
-    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
     dir_ensure("public/uploads/.thumbs");
-
-    char *esc_src = escape_shell_arg(src);
-    char *esc_dst = escape_shell_arg(dst);
-    if (!esc_src || !esc_dst) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
+    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
 
     int quality = 60;
     int compression = 5;
@@ -179,57 +186,45 @@ bool generate_image_thumb(const char *src, const char *dst, int max_w, int max_h
         quality = 82;
         compression = 5;
     }
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd),
-        "ffmpeg -hide_banner -loglevel error -threads 1 -i '%s' -vf 'scale=%d:%d:force_original_aspect_ratio=decrease' -frames:v 1 -c:v libwebp -quality %d -compression_level %d -y '%s'",
-        esc_src, max_w, max_h, quality, compression, esc_dst);
-    bool ok = run_ffmpeg(cmd);
-    cwist_free(esc_src);
-    cwist_free(esc_dst);
-    return ok;
+    char scale_expr[128], q_buf[16], c_buf[16];
+    snprintf(scale_expr, sizeof(scale_expr), "scale=%d:%d:force_original_aspect_ratio=decrease", max_w, max_h);
+    snprintf(q_buf, sizeof(q_buf), "%d", quality);
+    snprintf(c_buf, sizeof(c_buf), "%d", compression);
+    const char *args[] = {
+        "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-i", src,
+        "-vf", scale_expr,
+        "-frames:v", "1",
+        "-c:v", "libwebp",
+        "-quality", q_buf,
+        "-compression_level", c_buf,
+        "-y", dst,
+        NULL
+    };
+    return run_ffmpeg(args);
 }
 
 bool generate_gif_thumb(const char *src, const char *dst, int max_w, int max_h, int fps) {
     if (!src || !dst || max_w <= 0 || max_h <= 0 || fps <= 0) return false;
-    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
     dir_ensure("public/uploads/.thumbs");
+    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
 
-    char *esc_src = escape_shell_arg(src);
-    char *esc_dst = escape_shell_arg(dst);
-    if (!esc_src || !esc_dst) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
-
-    int needed = snprintf(NULL, 0,
-        "ffmpeg -hide_banner -loglevel error -threads 1 -i '%s' "
-        "-filter_complex '[0:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos,palettegen=stats_mode=diff[p];"
+    char filter_expr[512];
+    int needed = snprintf(filter_expr, sizeof(filter_expr),
+        "[0:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos,palettegen=stats_mode=diff[p];"
         "[0:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos[x];"
-        "[x][p]paletteuse=dither=bayer:bayer_scale=3' -loop 0 -y '%s'",
-        esc_src, fps, max_w, max_h, fps, max_w, max_h, esc_dst);
-    if (needed <= 0) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
-    char *cmd = (char *)malloc((size_t)needed + 1);
-    if (!cmd) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
-    snprintf(cmd, (size_t)needed + 1,
-        "ffmpeg -hide_banner -loglevel error -threads 1 -i '%s' "
-        "-filter_complex '[0:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos,palettegen=stats_mode=diff[p];"
-        "[0:v]fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos[x];"
-        "[x][p]paletteuse=dither=bayer:bayer_scale=3' -loop 0 -y '%s'",
-        esc_src, fps, max_w, max_h, fps, max_w, max_h, esc_dst);
-    bool ok = run_ffmpeg(cmd);
-    free(cmd);
-    cwist_free(esc_src);
-    cwist_free(esc_dst);
-    return ok;
+        "[x][p]paletteuse=dither=bayer:bayer_scale=3",
+        fps, max_w, max_h, fps, max_w, max_h);
+    if (needed <= 0 || (size_t)needed >= sizeof(filter_expr)) return false;
+    const char *args[] = {
+        "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-i", src,
+        "-filter_complex", filter_expr,
+        "-loop", "0",
+        "-y", dst,
+        NULL
+    };
+    return run_ffmpeg(args);
 }
 
 /* In-process fallback for generate_static_asset_webp when the ffmpeg spawn
@@ -312,135 +307,127 @@ static bool generate_static_asset_webp_inprocess(const char *src, const char *ds
 
 bool generate_static_asset_webp(const char *src, const char *dst, int max_w, int max_h) {
     if (!src || !dst || max_w <= 0 || max_h <= 0) return false;
+    dir_ensure("public/uploads/.thumbs");
     if (!validate_media_path(src) || !validate_media_path(dst)) return false;
     struct stat st;
     if (stat(src, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
-    dir_ensure("public/uploads/.thumbs");
 
-    char *esc_src = escape_shell_arg(src);
-    char *esc_dst = escape_shell_arg(dst);
-    if (!esc_src || !esc_dst) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
-
-    int quality = 55;
-    int compression = 6;
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd),
-        "ffmpeg -hide_banner -loglevel error -threads 1 -i '%s' -vf 'scale=%d:%d:force_original_aspect_ratio=decrease' -frames:v 1 -c:v libwebp -quality %d -compression_level %d -y '%s'",
-        esc_src, max_w, max_h, quality, compression, esc_dst);
-    bool ok = run_ffmpeg(cmd);
+    char scale_expr[128];
+    snprintf(scale_expr, sizeof(scale_expr), "scale=%d:%d:force_original_aspect_ratio=decrease", max_w, max_h);
+    const char *args[] = {
+        "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-i", src,
+        "-vf", scale_expr,
+        "-frames:v", "1",
+        "-c:v", "libwebp",
+        "-quality", "55",
+        "-compression_level", "6",
+        "-y", dst,
+        NULL
+    };
+    bool ok = run_ffmpeg(args);
     if (!ok) {
         CWIST_LOG_WARN("generate_static_asset_webp: ffmpeg failed for %s; falling back to in-process libwebp", src);
         ok = generate_static_asset_webp_inprocess(src, dst, max_w, max_h);
     }
-    cwist_free(esc_src);
-    cwist_free(esc_dst);
     return ok;
 }
 
 bool generate_video_thumb(const char *src, const char *dst, int max_w, int max_h) {
     if (!src || !dst || max_w <= 0 || max_h <= 0) return false;
-    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
     dir_ensure("public/uploads/.thumbs");
+    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
 
-    char *esc_src = escape_shell_arg(src);
-    char *esc_dst = escape_shell_arg(dst);
-    if (!esc_src || !esc_dst) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
-
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd),
-        "ffmpeg -hide_banner -loglevel error -threads 1 -ss 00:00:01 -i '%s' -vframes 1 -vf 'scale=%d:%d:force_original_aspect_ratio=decrease' -q:v 3 -y '%s'",
-        esc_src, max_w, max_h, esc_dst);
-    bool ok = run_ffmpeg(cmd);
+    char scale_expr[128];
+    snprintf(scale_expr, sizeof(scale_expr), "scale=%d:%d:force_original_aspect_ratio=decrease", max_w, max_h);
+    const char *args1[] = {
+        "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-ss", "00:00:01",
+        "-i", src,
+        "-vframes", "1",
+        "-vf", scale_expr,
+        "-q:v", "3",
+        "-y", dst,
+        NULL
+    };
+    bool ok = run_ffmpeg(args1);
     if (!ok) {
         unlink(dst);
-        snprintf(cmd, sizeof(cmd),
-            "ffmpeg -hide_banner -loglevel error -threads 1 -i '%s' -vframes 1 -vf 'scale=%d:%d:force_original_aspect_ratio=decrease' -q:v 3 -y '%s'",
-            esc_src, max_w, max_h, esc_dst);
-        ok = run_ffmpeg(cmd);
+        const char *args2[] = {
+            "-hide_banner", "-loglevel", "error", "-threads", "1",
+            "-i", src,
+            "-vframes", "1",
+            "-vf", scale_expr,
+            "-q:v", "3",
+            "-y", dst,
+            NULL
+        };
+        ok = run_ffmpeg(args2);
         if (!ok) unlink(dst);
     }
-    cwist_free(esc_src);
-    cwist_free(esc_dst);
     return ok;
 }
 
 bool generate_video_preview(const char *src, const char *dst, int max_h) {
     if (!src || !dst || max_h <= 0) return false;
-    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
     dir_ensure("public/uploads/.previews");
+    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
 
-    char *esc_src = escape_shell_arg(src);
-    char *esc_dst = escape_shell_arg(dst);
-    if (!esc_src || !esc_dst) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
-
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd),
-        "ffmpeg -hide_banner -loglevel error -threads 1 -i '%s' -vf 'scale=-2:min(%d\\,ih)' -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -c:a aac -b:a 160k -movflags +faststart -y '%s'",
-        esc_src, max_h, esc_dst);
-    bool ok = run_ffmpeg(cmd);
+    char scale_expr[128];
+    snprintf(scale_expr, sizeof(scale_expr), "scale=-2:min(%d\\,ih)", max_h);
+    const char *args[] = {
+        "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-i", src,
+        "-vf", scale_expr,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k",
+        "-movflags", "+faststart",
+        "-y", dst,
+        NULL
+    };
+    bool ok = run_ffmpeg(args);
     if (!ok) unlink(dst);
-    cwist_free(esc_src);
-    cwist_free(esc_dst);
     return ok;
 }
 
 bool generate_webm_preview(const char *src, const char *dst, int max_h) {
     if (!src || !dst || max_h <= 0) return false;
-    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
     dir_ensure("public/uploads/.previews");
+    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
 
-    char *esc_src = escape_shell_arg(src);
-    char *esc_dst = escape_shell_arg(dst);
-    if (!esc_src || !esc_dst) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
-
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd),
-        "ffmpeg -hide_banner -loglevel error -threads 1 -i '%s' -vf 'scale=-2:min(%d\\,ih)' -c:v libvpx -crf 10 -b:v 1M -an -y '%s'",
-        esc_src, max_h, esc_dst);
-    bool ok = run_ffmpeg(cmd);
+    char scale_expr[128];
+    snprintf(scale_expr, sizeof(scale_expr), "scale=-2:min(%d\\,ih)", max_h);
+    const char *args[] = {
+        "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-i", src,
+        "-vf", scale_expr,
+        "-c:v", "libvpx", "-crf", "10", "-b:v", "1M", "-an",
+        "-y", dst,
+        NULL
+    };
+    bool ok = run_ffmpeg(args);
     if (!ok) unlink(dst);
-    cwist_free(esc_src);
-    cwist_free(esc_dst);
     return ok;
 }
 
 bool generate_audio_preview(const char *src, const char *dst, int bitrate_kbps) {
     if (!src || !dst || bitrate_kbps <= 0) return false;
-    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
     dir_ensure("public/uploads/.previews");
+    if (!validate_media_path(src) || !validate_media_path(dst)) return false;
 
-    char *esc_src = escape_shell_arg(src);
-    char *esc_dst = escape_shell_arg(dst);
-    if (!esc_src || !esc_dst) {
-        cwist_free(esc_src);
-        cwist_free(esc_dst);
-        return false;
-    }
-
-    char cmd[4096];
-    snprintf(cmd, sizeof(cmd),
-        "ffmpeg -hide_banner -loglevel error -threads 1 -i '%s' -b:a %dk -f mp3 -y '%s'",
-        esc_src, bitrate_kbps, esc_dst);
-    bool ok = run_ffmpeg(cmd);
+    char br_buf[32];
+    snprintf(br_buf, sizeof(br_buf), "%dk", bitrate_kbps);
+    const char *args[] = {
+        "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-i", src,
+        "-b:a", br_buf,
+        "-f", "mp3",
+        "-y", dst,
+        NULL
+    };
+    bool ok = run_ffmpeg(args);
     if (!ok) unlink(dst);
-    cwist_free(esc_src);
-    cwist_free(esc_dst);
     return ok;
 }
 

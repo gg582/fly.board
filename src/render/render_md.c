@@ -1657,16 +1657,200 @@ static void inject_img_attrs(cwist_sstring *html) {
     cwist_sstring_destroy(out);
 }
 
+static bool ascii_strcasestr_n(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hay_len < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay_len; i++) {
+        size_t k = 0;
+        while (k < nlen && tolower((unsigned char)hay[i + k]) == tolower((unsigned char)needle[k])) k++;
+        if (k == nlen) return true;
+    }
+    return false;
+}
+
+static bool safe_inline_style_value(const char *val, size_t len) {
+    if (!val || len == 0 || len > 512) return false;
+    static const char *const allowed_props[] = {
+        "color", "background", "background-color", "font-size", "font-weight",
+        "font-style", "font-family", "text-decoration", "text-align",
+        "letter-spacing", "line-height", "opacity", "padding", "margin",
+        "border", "border-radius", "vertical-align"
+    };
+    if (ascii_strcasestr_n(val, len, "url") ||
+        ascii_strcasestr_n(val, len, "expression") ||
+        ascii_strcasestr_n(val, len, "javascript") ||
+        ascii_strcasestr_n(val, len, "vbscript") ||
+        ascii_strcasestr_n(val, len, "import") ||
+        ascii_strcasestr_n(val, len, "behavior") ||
+        ascii_strcasestr_n(val, len, "binding")) {
+        return false;
+    }
+    size_t i = 0;
+    int decls = 0;
+    while (i < len) {
+        while (i < len && (val[i] == ' ' || val[i] == '\t' || val[i] == '\n' || val[i] == '\r' || val[i] == ';')) i++;
+        if (i >= len) break;
+        size_t semi = i;
+        while (semi < len && val[semi] != ';') semi++;
+        const char *colon = memchr(val + i, ':', semi - i);
+        if (!colon) return false;
+        size_t pstart = i, pend = (size_t)(colon - val);
+        while (pend > pstart && (val[pend - 1] == ' ' || val[pend - 1] == '\t')) pend--;
+        size_t plen = pend - pstart;
+        bool prop_ok = false;
+        for (size_t k = 0; k < sizeof(allowed_props) / sizeof(allowed_props[0]); k++) {
+            if (strlen(allowed_props[k]) == plen && strncasecmp(val + pstart, allowed_props[k], plen) == 0) {
+                prop_ok = true;
+                break;
+            }
+        }
+        if (!prop_ok) return false;
+        size_t vstart = (size_t)(colon - val) + 1;
+        size_t vend = semi;
+        while (vstart < vend && (val[vstart] == ' ' || val[vstart] == '\t')) vstart++;
+        while (vend > vstart && (val[vend - 1] == ' ' || val[vend - 1] == '\t')) vend--;
+        if (vstart >= vend) return false;
+        for (size_t p = vstart; p < vend; p++) {
+            unsigned char c = (unsigned char)val[p];
+            if (c < 0x20 || c == 0x7f || c == '<' || c == '>' || c == '\\' ||
+                c == '{' || c == '}' || c == '\"' || c == ':' || c == '&') {
+                return false;
+            }
+        }
+        decls++;
+        i = semi + 1;
+    }
+    return decls > 0;
+}
+
+static bool safe_inline_attr_value(const char *attr, const char *val, size_t len) {
+    if (!val || len == 0 || len > 512) return false;
+    if (strcmp(attr, "style") == 0) return safe_inline_style_value(val, len);
+    if (strcmp(attr, "class") == 0) {
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)val[i];
+            if (!(isalnum(c) || c == ' ' || c == '-' || c == '_')) return false;
+        }
+        return true;
+    }
+    if (strcmp(attr, "color") == 0) {
+        if (ascii_strcasestr_n(val, len, "url") || ascii_strcasestr_n(val, len, "expression")) return false;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)val[i];
+            if (!(isalnum(c) || c == '#' || c == '(' || c == ')' || c == ',' ||
+                  c == '.' || c == '%' || c == ' ' || c == '/' || c == '-')) return false;
+        }
+        return true;
+    }
+    if (strcmp(attr, "face") == 0) {
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)val[i];
+            if (!(isalnum(c) || c == ' ' || c == ',' || c == '-' || c == '_')) return false;
+        }
+        return true;
+    }
+    if (strcmp(attr, "size") == 0) {
+        if (len > 8) return false;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)val[i];
+            if (!(isdigit(c) || (i == 0 && (c == '+' || c == '-')))) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* Reconstruct an escaped inline styling tag (&lt;span|font|mark ...&gt;)
+ * ONLY when every single attribute is in the strict allowlist with a safe
+ * value. Any event handler (on*), autofocus, tabindex, animation, url(), etc.
+ * rejects the entire tag so it remains harmlessly HTML-escaped. */
+static bool try_rebuild_safe_inline_tag(const char *tag_name, const char *escaped_attrs,
+                                        size_t escaped_len, char *out_buf, size_t out_cap) {
+    char decoded[1024];
+    size_t dlen = 0;
+    for (size_t i = 0; i < escaped_len; ) {
+        if (dlen + 1 >= sizeof(decoded)) return false;
+        if (i + 6 <= escaped_len && strncmp(escaped_attrs + i, "&quot;", 6) == 0) {
+            decoded[dlen++] = '\"'; i += 6;
+        } else if (i + 5 <= escaped_len && strncmp(escaped_attrs + i, "&#39;", 5) == 0) {
+            decoded[dlen++] = '\''; i += 5;
+        } else if (i + 6 <= escaped_len && strncmp(escaped_attrs + i, "&#x27;", 6) == 0) {
+            decoded[dlen++] = '\''; i += 6;
+        } else if (i + 5 <= escaped_len && strncmp(escaped_attrs + i, "&amp;", 5) == 0) {
+            decoded[dlen++] = '&'; i += 5;
+        } else {
+            decoded[dlen++] = escaped_attrs[i++];
+        }
+    }
+    decoded[dlen] = '\0';
+
+    size_t out_pos = (size_t)snprintf(out_buf, out_cap, "<%s", tag_name);
+    if (out_pos >= out_cap) return false;
+
+    bool is_font = (strcmp(tag_name, "font") == 0);
+    int attr_count = 0;
+    size_t p = 0;
+    while (p < dlen) {
+        while (p < dlen && (decoded[p] == ' ' || decoded[p] == '\t' || decoded[p] == '\n' || decoded[p] == '\r')) p++;
+        if (p >= dlen) break;
+
+        size_t nstart = p;
+        while (p < dlen && (isalnum((unsigned char)decoded[p]) || decoded[p] == '-' || decoded[p] == '_')) p++;
+        size_t nlen = p - nstart;
+        if (nlen == 0 || nlen >= 32) return false;
+
+        char aname[32];
+        for (size_t k = 0; k < nlen; k++) aname[k] = (char)tolower((unsigned char)decoded[nstart + k]);
+        aname[nlen] = '\0';
+
+        bool allowed = (strcmp(aname, "style") == 0 || strcmp(aname, "class") == 0 ||
+                        (is_font && (strcmp(aname, "color") == 0 || strcmp(aname, "face") == 0 || strcmp(aname, "size") == 0)));
+        if (!allowed) return false;
+
+        while (p < dlen && (decoded[p] == ' ' || decoded[p] == '\t')) p++;
+        if (p >= dlen || decoded[p] != '=') return false;
+        p++;
+        while (p < dlen && (decoded[p] == ' ' || decoded[p] == '\t')) p++;
+        if (p >= dlen) return false;
+
+        char quote = 0;
+        if (decoded[p] == '\"' || decoded[p] == '\'') {
+            quote = decoded[p++];
+        }
+        size_t vstart = p;
+        if (quote) {
+            while (p < dlen && decoded[p] != quote) p++;
+            if (p >= dlen) return false;
+        } else {
+            while (p < dlen && decoded[p] != ' ' && decoded[p] != '\t' && decoded[p] != '\n' && decoded[p] != '\r') p++;
+        }
+        size_t vlen = p - vstart;
+        if (quote) p++;
+
+        if (!safe_inline_attr_value(aname, decoded + vstart, vlen)) return false;
+
+        int added = snprintf(out_buf + out_pos, out_cap - out_pos, " %s=\"%.*s\"", aname, (int)vlen, decoded + vstart);
+        if (added < 0 || out_pos + (size_t)added + 2 >= out_cap) return false;
+        out_pos += (size_t)added;
+        attr_count++;
+    }
+
+    if (attr_count == 0) return false;
+    out_buf[out_pos++] = '>';
+    out_buf[out_pos] = '\0';
+    return true;
+}
+
 static void restore_inline_styled_spans(cwist_sstring *html) {
     const char *data = html->data;
     size_t len = strlen(data);
-    if (len == 0) return;
+    if (len == 0 || !strstr(data, "&lt;")) return;
 
     cwist_sstring *out = cwist_sstring_create();
     size_t i = 0;
+    int open_span = 0, open_font = 0, open_mark = 0;
 
     while (i < len) {
-        /* Unescape safe opening tags: &lt;span style="..."&gt;, &lt;font color="..."&gt;, &lt;mark style="..."&gt; */
         if (i + 4 <= len && strncmp(data + i, "&lt;", 4) == 0) {
             const char *tag_name = NULL;
             size_t tag_name_len = 0;
@@ -1680,28 +1864,15 @@ static void restore_inline_styled_spans(cwist_sstring *html) {
                               data[scan_pos + tag_name_len] == '\n' || data[scan_pos + tag_name_len] == '\r'))) {
                 const char *gt_pos = strstr(data + i, "&gt;");
                 if (gt_pos) {
-                    size_t tag_escaped_len = (size_t)(gt_pos + 4 - (data + i));
-                    /* Check if the tag contains style, color, face, or class attributes */
-                    if (strstr(data + i, "style=") || strstr(data + i, "color=") ||
-                        strstr(data + i, "face=") || strstr(data + i, "class=")) {
-                        /* Emit raw '<' */
-                        cwist_sstring_append(out, "<");
-                        /* Unescape the attribute portion between &lt; and &gt; */
-                        const char *inner = data + i + 4;
-                        size_t inner_len = (size_t)(gt_pos - inner);
-                        cwist_sstring *attr_buf = cwist_sstring_create();
-                        cwist_sstring_append_len(attr_buf, inner, inner_len);
-                        /* Unescape &quot; &amp; in attributes */
-                        char *cur = attr_buf->data;
-                        while (*cur) {
-                            if (strncmp(cur, "&quot;", 6) == 0) { cwist_sstring_append(out, "\""); cur += 6; }
-                            else if (strncmp(cur, "&amp;", 5) == 0) { cwist_sstring_append(out, "&"); cur += 5; }
-                            else if (strncmp(cur, "&#39;", 5) == 0) { cwist_sstring_append(out, "'"); cur += 5; }
-                            else { cwist_sstring_append_len(out, cur, 1); cur++; }
-                        }
-                        cwist_sstring_destroy(attr_buf);
-                        cwist_sstring_append(out, ">");
-                        i += tag_escaped_len;
+                    const char *attrs = data + scan_pos + tag_name_len;
+                    size_t attrs_len = (size_t)(gt_pos - attrs);
+                    char rebuilt[1088];
+                    if (try_rebuild_safe_inline_tag(tag_name, attrs, attrs_len, rebuilt, sizeof(rebuilt))) {
+                        cwist_sstring_append(out, rebuilt);
+                        if (tag_name[0] == 's') open_span++;
+                        else if (tag_name[0] == 'f') open_font++;
+                        else open_mark++;
+                        i = (size_t)(gt_pos + 4 - data);
                         continue;
                     }
                 }
@@ -1710,11 +1881,14 @@ static void restore_inline_styled_spans(cwist_sstring *html) {
                                                strncasecmp(data + scan_pos, "/mark", 5) == 0)) {
                 const char *gt_pos = strstr(data + i, "&gt;");
                 if (gt_pos && gt_pos == data + i + 4 + 5) {
-                    char close_tag[16];
-                    snprintf(close_tag, sizeof(close_tag), "</%.*s>", 4, data + scan_pos + 1);
-                    cwist_sstring_append(out, close_tag);
-                    i += 4 + 5 + 4; /* &lt; /span &gt; */
-                    continue;
+                    char c1 = (char)tolower((unsigned char)data[scan_pos + 1]);
+                    int *depth = (c1 == 's') ? &open_span : (c1 == 'f') ? &open_font : &open_mark;
+                    if (*depth > 0) {
+                        (*depth)--;
+                        cwist_sstring_append(out, c1 == 's' ? "</span>" : c1 == 'f' ? "</font>" : "</mark>");
+                        i += 4 + 5 + 4;
+                        continue;
+                    }
                 }
             }
         }

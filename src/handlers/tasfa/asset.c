@@ -32,25 +32,29 @@ void handler_asset_tasfa_handshake(cwist_http_request *req, cwist_http_response 
                 normalize_tasfa_image_dimensions(&w, &h);
 
                 char scope_fname[512] = {0};
-                const char *raw_fname = cwist_query_map_get(req->path_params, "filename");
                 snprintf(scope_fname, sizeof(scope_fname), "%s_", scope ? scope : "unknown");
                 char *p_sf = scope_fname + strlen(scope_fname);
-                for (int i = 0; raw_fname && raw_fname[i] && (size_t)(p_sf - scope_fname) < sizeof(scope_fname) - 1; i++) {
-                    *p_sf++ = (raw_fname[i] == '/') ? '_' : raw_fname[i];
+                for (int i = 0; filename[i] && (size_t)(p_sf - scope_fname) < sizeof(scope_fname) - 1; i++) {
+                    unsigned char c = (unsigned char)filename[i];
+                    *p_sf++ = (isalnum(c) || c == '-' || c == '_' || c == '.') ? (char)c : '_';
                 }
                 *p_sf = '\0';
 
                 char thumb_img_path[PATH_MAX];
-                snprintf(thumb_img_path, sizeof(thumb_img_path), "public/uploads/.thumbs/asset_%s_%dx%d.webp", scope_fname, w, h);
+                int tn = snprintf(thumb_img_path, sizeof(thumb_img_path), "public/uploads/.thumbs/asset_%s_%dx%d.webp", scope_fname, w, h);
                 struct stat pst;
-                if (stat(thumb_img_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
-                    snprintf(path, sizeof(path), "%s", thumb_img_path);
-                    mime = "image/webp";
-                } else if (strcmp(scope, "img") != 0) {
-                    /* uploads and other dynamic scopes: generate on demand if not pre-generated */
-                    if (generate_image_thumb(path, thumb_img_path, w, h)) {
+                if (tn > 0 && (size_t)tn < sizeof(thumb_img_path) &&
+                    is_safe_public_path(thumb_img_path) &&
+                    (!dir_ensure("public/uploads/.thumbs") || path_is_within_dir("public/uploads/.thumbs", thumb_img_path))) {
+                    if (stat(thumb_img_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
                         snprintf(path, sizeof(path), "%s", thumb_img_path);
                         mime = "image/webp";
+                    } else if (strcmp(scope, "img") != 0) {
+                        /* uploads and other dynamic scopes: generate on demand if not pre-generated */
+                        if (generate_image_thumb(path, thumb_img_path, w, h)) {
+                            snprintf(path, sizeof(path), "%s", thumb_img_path);
+                            mime = "image/webp";
+                        }
                     }
                 }
                 /* For img scope, rely on startup pre-generation; fall through to original file if thumb missing */
@@ -77,11 +81,11 @@ void handler_asset_tasfa_handshake(cwist_http_request *req, cwist_http_response 
     );
     cJSON *obj = NULL;
     char media_name[512];
-    const char *raw_fname = cwist_query_map_get(req->path_params, "filename");
     snprintf(media_name, sizeof(media_name), "%s_", scope ? scope : "unknown");
     char *p = media_name + strlen(media_name);
-    for (int i = 0; raw_fname && raw_fname[i] && (size_t)(p - media_name) < sizeof(media_name) - 1; i++) {
-        *p++ = (raw_fname[i] == '/') ? '_' : raw_fname[i];
+    for (int i = 0; filename[i] && (size_t)(p - media_name) < sizeof(media_name) - 1; i++) {
+        unsigned char c = (unsigned char)filename[i];
+        *p++ = (isalnum(c) || c == '-' || c == '_' || c == '.') ? (char)c : '_';
     }
     *p = '\0';
 

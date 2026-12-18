@@ -708,11 +708,7 @@ void handler_sw_js(cwist_http_request *req, cwist_http_response *res) {
  * get pre-compressed (zstd/br/gzip) immutable assets over HTTP/2 and HTTP/3.
  * CWIST's built-in static directory helper bypasses the compression cache. */
 static bool safe_static_filename(const char *name) {
-    if (!name || !name[0]) return false;
-    if (name[0] == '.') return false;
-    if (strstr(name, "..")) return false;
-    if (strchr(name, '/')) return false;
-    return true;
+    return is_safe_filename_segment(name);
 }
 
 void handler_static_js(cwist_http_request *req, cwist_http_response *res) {
@@ -731,6 +727,7 @@ void handler_static_js(cwist_http_request *req, cwist_http_response *res) {
     if (fn_len > 3 && strcmp(filename + fn_len - 3, ".js") == 0) {
         char min_path[PATH_MAX];
         if (snprintf(min_path, sizeof(min_path), "public/js/%.*s.min.js", (int)(fn_len - 3), filename) < (int)sizeof(min_path) &&
+            path_is_within_dir("public/js", min_path) &&
             access(min_path, R_OK) == 0) {
             served = send_cached_file_response(req, res, min_path,
                                                "application/javascript; charset=utf-8",
@@ -738,7 +735,11 @@ void handler_static_js(cwist_http_request *req, cwist_http_response *res) {
         }
     }
     if (!served) {
-        snprintf(path, sizeof(path), "public/js/%s", filename);
+        int n = snprintf(path, sizeof(path), "public/js/%s", filename);
+        if (n < 0 || (size_t)n >= sizeof(path) || !path_is_within_dir("public/js", path)) {
+            res->status_code = CWIST_HTTP_NOT_FOUND;
+            return;
+        }
         const char *mime = (fn_len > 5 && strcmp(filename + fn_len - 5, ".wasm") == 0)
                            ? "application/wasm"
                            : "application/javascript; charset=utf-8";
@@ -757,8 +758,9 @@ void handler_static_font(cwist_http_request *req, cwist_http_response *res) {
         return;
     }
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "public/fonts/%s", filename);
-    if (!send_cached_file_response(req, res, path,
+    int n = snprintf(path, sizeof(path), "public/fonts/%s", filename);
+    if (n < 0 || (size_t)n >= sizeof(path) || !path_is_within_dir("public/fonts", path) ||
+        !send_cached_file_response(req, res, path,
                                    "font/woff2",
                                    "public, max-age=31536000, immutable", NULL)) {
         res->status_code = CWIST_HTTP_NOT_FOUND;
@@ -772,8 +774,9 @@ void handler_static_css(cwist_http_request *req, cwist_http_response *res) {
         return;
     }
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "public/css/%s", filename);
-    if (!send_cached_file_response(req, res, path,
+    int n = snprintf(path, sizeof(path), "public/css/%s", filename);
+    if (n < 0 || (size_t)n >= sizeof(path) || !path_is_within_dir("public/css", path) ||
+        !send_cached_file_response(req, res, path,
                                    "text/css; charset=utf-8",
                                    "public, max-age=31536000, immutable", NULL)) {
         res->status_code = CWIST_HTTP_NOT_FOUND;

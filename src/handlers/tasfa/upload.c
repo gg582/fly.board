@@ -27,7 +27,7 @@ void handler_file_upload_init(cwist_http_request *req, cwist_http_response *res)
     long long total_size = atoll(cwist_query_map_get(kv, "total_size") ? cwist_query_map_get(kv, "total_size") : "0");
     int post_id = atoi(cwist_query_map_get(kv, "post_id") ? cwist_query_map_get(kv, "post_id") : "0");
     int requested_chunk_size = atoi(cwist_query_map_get(kv, "chunk_size") ? cwist_query_map_get(kv, "chunk_size") : "0");
-    if (!filename || !is_safe_filename_simple(filename) || total_size <= 0 || !ensure_tasfa_roots()) {
+    if (!filename || !upload_filename_allowed(filename) || total_size <= 0 || !ensure_tasfa_roots()) {
         cwist_query_map_destroy(kv);
         send_json_response(res, session_error_json("invalid upload init payload"), CWIST_HTTP_BAD_REQUEST);
         return;
@@ -1046,8 +1046,22 @@ static bool tasfa_finalize_session_process(cwist_db *db,
     finalize_cache_update_status(upload_id, "Processing media previews...");
 
     char mime_buf[128] = {0};
+    const char *ext_mime = mime_type(filename);
     if (!mime_type_from_data(temp_path, mime_buf, sizeof(mime_buf))) {
-        snprintf(mime_buf, sizeof(mime_buf), "%s", mime_type(filename));
+        snprintf(mime_buf, sizeof(mime_buf), "%s", ext_mime);
+    }
+
+    if (!upload_filename_allowed(filename) ||
+        upload_mime_is_dangerous(mime_buf) || upload_mime_is_dangerous(ext_mime) ||
+        !upload_policy_check(mime_buf) || !upload_policy_check(ext_mime)) {
+        CWIST_LOG_WARN("[TASFA] Upload rejected by policy: %s (%s)", mime_buf, filename);
+        cJSON_Delete(meta);
+        close_upload_session_lock(lock_fd);
+        cleanup_upload_session(upload_id);
+        tasfa_queue_leave(g_q_uploads, tasfa_upload_session_limit(), upload_id);
+        *out_status = CWIST_HTTP_BAD_REQUEST;
+        *out_response = session_error_json("file type or filename not allowed");
+        return false;
     }
 
     char final_path[PATH_MAX];
@@ -1072,7 +1086,18 @@ static bool tasfa_finalize_session_process(cwist_db *db,
         } else {
             strcat(final_filename, ".webm");
         }
-        snprintf(final_path, sizeof(final_path), "public/uploads/%s_%s", upload_id, final_filename);
+        int fn_len = snprintf(final_path, sizeof(final_path), "public/uploads/%s_%s", upload_id, final_filename);
+        if (fn_len < 0 || (size_t)fn_len >= sizeof(final_path) ||
+            !path_is_within_dir("public/uploads", final_path)) {
+            if (media_acquired) tasfa_media_concurrency_release();
+            cJSON_Delete(meta);
+            close_upload_session_lock(lock_fd);
+            cleanup_upload_session(upload_id);
+            tasfa_queue_leave(g_q_uploads, tasfa_upload_session_limit(), upload_id);
+            *out_status = CWIST_HTTP_BAD_REQUEST;
+            *out_response = session_error_json("invalid final upload path");
+            return false;
+        }
         if (generate_webm_preview(temp_path, final_path, 720)) {
             unlink(temp_path);
             snprintf(mime_buf, sizeof(mime_buf), "video/webm");
@@ -1087,12 +1112,16 @@ static bool tasfa_finalize_session_process(cwist_db *db,
     }
 
     if (!gif_converted) {
-        snprintf(final_path, sizeof(final_path), "public/uploads/%s_%s", upload_id, final_filename);
-        if (rename_fallback(temp_path, final_path) != 0) {
+        int fn_len = snprintf(final_path, sizeof(final_path), "public/uploads/%s_%s", upload_id, final_filename);
+        if (fn_len < 0 || (size_t)fn_len >= sizeof(final_path) ||
+            !path_is_within_dir("public/uploads", final_path) ||
+            rename_fallback(temp_path, final_path) != 0) {
             FLY_LOG_ERROR("[TASFA] final file rename failed from %s to %s: errno=%d (%s)", temp_path, final_path, errno, strerror(errno));
-            tasfa_media_concurrency_release();
+            if (media_acquired) tasfa_media_concurrency_release();
             cJSON_Delete(meta);
             close_upload_session_lock(lock_fd);
+            cleanup_upload_session(upload_id);
+            tasfa_queue_leave(g_q_uploads, tasfa_upload_session_limit(), upload_id);
             *out_status = CWIST_HTTP_INTERNAL_ERROR;
             *out_response = session_error_json("final file create failed");
             return false;
@@ -1129,8 +1158,10 @@ static bool tasfa_finalize_session_process(cwist_db *db,
         if (!active_filename) { fid = 0; break; }
         if (strcmp(active_filename, filename) != 0) {
             char new_final_path[PATH_MAX];
-            snprintf(new_final_path, sizeof(new_final_path), "public/uploads/%s_%s", upload_id, active_filename);
-            if (rename_fallback(final_path, new_final_path) != 0) {
+            int nlen = snprintf(new_final_path, sizeof(new_final_path), "public/uploads/%s_%s", upload_id, active_filename);
+            if (!upload_filename_allowed(active_filename) || nlen < 0 || (size_t)nlen >= sizeof(new_final_path) ||
+                !path_is_within_dir("public/uploads", new_final_path) ||
+                rename_fallback(final_path, new_final_path) != 0) {
                 FLY_LOG_ERROR("[TASFA] final file rename for uniqueness failed from %s to %s", final_path, new_final_path);
                 fid = 0; break;
             }

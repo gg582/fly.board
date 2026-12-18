@@ -68,6 +68,23 @@ static inline size_t fb_utf8_truncate_len(const char *str, size_t max_bytes) {
     return i;
 }
 
+static inline bool fb_is_safe_filename_segment(const char *name) {
+    if (!name || name[0] == '\0')
+        return false;
+    if (name[0] == '.')
+        return false;
+    size_t len = 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p < 0x20 || *p == 0x7f)
+            return false;
+        if (*p == '.' && p[1] == '.')
+            return false;
+        if (++len > 255)
+            return false;
+    }
+    return true;
+}
+
 static inline bool fb_is_safe_public_path(const char *path) {
     if (!path || path[0] == '\0')
         return false;
@@ -75,6 +92,13 @@ static inline bool fb_is_safe_public_path(const char *path) {
         return false;
     if (path[0] == '.' && path[1] == '.')
         return false;
+
+    for (const unsigned char *c = (const unsigned char *)path; *c; c++) {
+        if (*c == '\\' || *c < 0x20 || *c == 0x7f)
+            return false;
+        if (*c == '.' && c[1] == '.')
+            return false;
+    }
 
     static const char *allowed_prefixes[] = {
         "public/uploads/",
@@ -86,7 +110,7 @@ static inline bool fb_is_safe_public_path(const char *path) {
     bool has_allowed_prefix = false;
     for (size_t i = 0; i < sizeof(allowed_prefixes) / sizeof(allowed_prefixes[0]); i++) {
         size_t plen = strlen(allowed_prefixes[i]);
-        if (strncmp(path, allowed_prefixes[i], plen) == 0) {
+        if (strncmp(path, allowed_prefixes[i], plen) == 0 && path[plen] != '\0') {
             has_allowed_prefix = true;
             break;
         }

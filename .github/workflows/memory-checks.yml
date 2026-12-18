@@ -312,6 +312,11 @@ jobs:
         env:
           EXTRA_CFLAGS: -I${{ github.workspace }}/third_party/libttak/include
 
+      - name: Run path, upload, and XSS security regression test
+        run: make check-path-upload-security
+        env:
+          EXTRA_CFLAGS: -I${{ github.workspace }}/third_party/libttak/include
+
       - name: Run FlyWire missing-file repair test
         run: make check-flywire-fetch check-flywire-sync check-autoupdate
         env:

@@ -2,6 +2,7 @@
 #include "crypto/fly_crypto.h"
 #include "db/db_internal.h"
 #include "db/fts5_mecab.h"
+#include "utils/utils.h"
 #include <cjson/cJSON.h>
 #include <cwist/core/mem/alloc.h>
 #include <dirent.h>
@@ -467,6 +468,9 @@ static bool read_archive(const char *path, archive_read_t *a, const char *stage_
 /* Manifest paths must stay inside the places a backup writes. */
 static bool restore_path_ok(const char *p) {
     if (!p || !p[0] || p[0] == '/' || strstr(p, "..") || strstr(p, "//") || strchr(p, '\\')) return false;
+    for (const unsigned char *c = (const unsigned char *)p; *c; c++) {
+        if (*c < 0x20 || *c == 0x7f) return false;
+    }
     for (size_t i = 0; i < ARRAY_LEN(k_db_paths); i++) if (!strcmp(p, k_db_paths[i])) return true;
     for (size_t i = 0; i < ARRAY_LEN(k_settings); i++) if (!strcmp(p, k_settings[i])) return true;
     for (size_t i = 0; i < ARRAY_LEN(k_secret_paths); i++) if (!strcmp(p, k_secret_paths[i])) return true;
@@ -1269,9 +1273,11 @@ static void iso_time(const char *t, char out[32]) {
 static void safe_name(const char *in, char *out, size_t out_size) {
     size_t o = 0;
     for (const char *p = in ? in : ""; *p && o + 1 < out_size; p++) {
-        char c = *p;
-        /* Spaces too: Markdown link targets end at whitespace. */
-        out[o++] = (c == '/' || c == '\\' || c == ' ' || c == '(' || c == ')' || (unsigned char)c < 0x20) ? '_' : c;
+        unsigned char c = (unsigned char)*p;
+        /* Spaces too: Markdown link targets end at whitespace. Also prevent "..". */
+        bool bad = (c == '/' || c == '\\' || c == ' ' || c == '(' || c == ')' || c < 0x20 || c == 0x7f ||
+                    (c == '.' && o > 0 && out[o - 1] == '.'));
+        out[o++] = bad ? '_' : (char)c;
     }
     out[o] = '\0';
     if (o == 0 || out[0] == '.') out[0] = '_';
@@ -1452,7 +1458,7 @@ static int cmd_export_markdown(const char *out_dir, bool rewrite) {
 
         char path[PATH_MAX];
         snprintf(path, sizeof(path), "%s/posts/%s.md", out_dir, sname);
-        if (!mkdirs_for(path)) { free(body); ok = false; break; }
+        if (!is_safe_filename_segment(sname) || !mkdirs_for(path) || !path_is_within_dir(out_dir, path)) { free(body); ok = false; break; }
         FILE *f = fopen(path, "wb");
         if (!f) { free(body); ok = false; break; }
         char ts[32];
@@ -1506,7 +1512,7 @@ static int cmd_export_markdown(const char *out_dir, bool rewrite) {
                 yaml_str(f, "pqc_signed_body", orig_rel);
                 char orig[PATH_MAX + 512];
                 snprintf(orig, sizeof(orig), "%s/%s", out_dir, orig_rel);
-                if (!write_text(orig, content, strlen(content))) ok = false;
+                if (!path_is_within_dir(out_dir, orig) || !write_text(orig, content, strlen(content))) ok = false;
             }
         }
         fputs("---\n", f);

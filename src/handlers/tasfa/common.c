@@ -200,34 +200,46 @@ cJSON *session_error_json(const char *error) {
 }
 
 bool is_safe_segment(const char *value) {
-    if (!value || !value[0]) return false;
+    if (!value || !value[0] || value[0] == '.') return false;
+    size_t len = 0;
     for (const unsigned char *p = (const unsigned char *)value; *p; ++p) {
         if (!(isalnum(*p) || *p == '-' || *p == '_' || *p == '.')) return false;
+        if (*p == '.' && p[1] == '.') return false;
+        if (++len > 128) return false;
     }
     return true;
 }
 
 bool is_safe_filename_simple(const char *name) {
-    return name && name[0] && strchr(name, '/') == NULL && strchr(name, '\\') == NULL;
+    return is_safe_filename_segment(name);
 }
 
 bool is_safe_upload_asset_name(const char *name) {
-    if (is_safe_filename_simple(name)) return true;
+    if (is_safe_filename_segment(name)) return true;
     if (!name) return false;
-    if (strncmp(name, ".thumbs/", 8) == 0) return is_safe_filename_simple(name + 8);
-    if (strncmp(name, ".previews/", 10) == 0) return is_safe_filename_simple(name + 10);
+    if (strncmp(name, ".thumbs/", 8) == 0) return is_safe_filename_segment(name + 8);
+    if (strncmp(name, ".previews/", 10) == 0) return is_safe_filename_segment(name + 10);
     return false;
 }
 
 char *decode_segment(const char *src) {
+    if (!src) return NULL;
     size_t len = strlen(src);
     char *out = (char *)cwist_alloc(len + 1);
     if (!out) return NULL;
     size_t j = 0;
     for (size_t i = 0; i < len; i++) {
-        if (src[i] == '%' && i + 2 < len && isxdigit((unsigned char)src[i + 1]) && isxdigit((unsigned char)src[i + 2])) {
+        if (src[i] == '%') {
+            if (i + 2 >= len || !isxdigit((unsigned char)src[i + 1]) || !isxdigit((unsigned char)src[i + 2])) {
+                cwist_free(out);
+                return NULL;
+            }
             unsigned int value = 0;
             sscanf(src + i + 1, "%2x", &value);
+            if (value == 0) {
+                cwist_free(out);
+                return NULL;
+            }
             out[j++] = (char)value;
             i += 2;
         } else {

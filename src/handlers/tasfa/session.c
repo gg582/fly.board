@@ -482,11 +482,11 @@ bool send_file_slice_response(cwist_http_request *req, cwist_http_response *res,
     unsigned char stream_key[32], stream_iv_seed[12];
     bool use_encryption = false;
 
-    if (session_id) {
+    if (session_id && is_safe_segment(session_id)) {
         char htp_path[PATH_MAX];
         download_session_dir(htp_path, sizeof(htp_path), session_id);
         strncat(htp_path, "/htp.bin", sizeof(htp_path) - strlen(htp_path) - 1);
-        int hfd = open(htp_path, O_RDONLY);
+        int hfd = path_is_within_dir(TASFA_DOWNLOAD_DIR, htp_path) ? open(htp_path, O_RDONLY) : -1;
         if (hfd >= 0) {
             char tag[HTP_TAG_LEN] = {0};
             uint64_t raw = 0, balanced = 0;
@@ -555,24 +555,31 @@ bool send_file_slice_response(cwist_http_request *req, cwist_http_response *res,
 bool resolve_asset_scope_path(cwist_db *db, const char *scope, const char *encoded, char *storage_path, size_t storage_len,
                                char *filename, size_t filename_len, const char **mime_out) {
     (void)db;
-    char *decoded = decode_segment(encoded ? encoded : "");
+    if (!scope || !encoded || !storage_path || !filename) return false;
+    char *decoded = decode_segment(encoded);
     bool ok = false;
     if (!decoded) return false;
-    if (!strcmp(scope ? scope : "", "img") && is_safe_filename_simple(decoded)) {
-        snprintf(storage_path, storage_len, "public/img/%s", decoded);
-        snprintf(filename, filename_len, "%s", decoded);
-        if (mime_out) *mime_out = mime_type(decoded);
-        ok = true;
-    } else if (!strcmp(scope ? scope : "", "uploads") && is_safe_upload_asset_name(decoded)) {
-        snprintf(storage_path, storage_len, "public/uploads/%s", decoded);
-        snprintf(filename, filename_len, "%s", decoded);
-        if (mime_out) *mime_out = mime_type(decoded);
-        ok = true;
-    } else if (!strcmp(scope ? scope : "", "profile") && is_safe_filename_simple(decoded)) {
-        snprintf(storage_path, storage_len, "public/profile/%s", decoded);
-        snprintf(filename, filename_len, "%s", decoded);
-        if (mime_out) *mime_out = mime_type(decoded);
-        ok = true;
+    if (!strcmp(scope, "img") && is_safe_filename_simple(decoded)) {
+        int n = snprintf(storage_path, storage_len, "public/img/%s", decoded);
+        if (n > 0 && (size_t)n < storage_len && path_is_within_dir("public/img", storage_path)) {
+            snprintf(filename, filename_len, "%s", decoded);
+            if (mime_out) *mime_out = mime_type(decoded);
+            ok = true;
+        }
+    } else if (!strcmp(scope, "uploads") && is_safe_upload_asset_name(decoded)) {
+        int n = snprintf(storage_path, storage_len, "public/uploads/%s", decoded);
+        if (n > 0 && (size_t)n < storage_len && path_is_within_dir("public/uploads", storage_path)) {
+            snprintf(filename, filename_len, "%s", decoded);
+            if (mime_out) *mime_out = mime_type(decoded);
+            ok = true;
+        }
+    } else if (!strcmp(scope, "profile") && is_safe_filename_simple(decoded)) {
+        int n = snprintf(storage_path, storage_len, "public/profile/%s", decoded);
+        if (n > 0 && (size_t)n < storage_len && path_is_within_dir("public/profile", storage_path)) {
+            snprintf(filename, filename_len, "%s", decoded);
+            if (mime_out) *mime_out = mime_type(decoded);
+            ok = true;
+        }
     }
     cwist_free(decoded);
     return ok;
@@ -591,10 +598,12 @@ bool init_download_session(const char *filename, const char *mime, const char *s
     uint64_t modulus_M = 0;
 
     /* Load pre-calculated HTP metadata if available */
-    if (media_name && media_name[0]) {
+    if (media_name && is_safe_segment(media_name)) {
         char src_htp[PATH_MAX], dst_htp[PATH_MAX + 16];
-        snprintf(src_htp, sizeof(src_htp), "data/tasfa/media_htp/%s/htp.bin", media_name);
-        if (snprintf(dst_htp, sizeof(dst_htp), "%s/htp.bin", dir_path) < (int)sizeof(dst_htp)) {
+        int sn = snprintf(src_htp, sizeof(src_htp), "data/tasfa/media_htp/%s/htp.bin", media_name);
+        if (sn > 0 && (size_t)sn < sizeof(src_htp) &&
+            path_is_within_dir("data/tasfa/media_htp", src_htp) &&
+            snprintf(dst_htp, sizeof(dst_htp), "%s/htp.bin", dir_path) < (int)sizeof(dst_htp)) {
             struct stat st;
             if (stat(src_htp, &st) == 0 && st.st_size > 0) {
                 /* Copy HTP metadata to session dir */

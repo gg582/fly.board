@@ -284,8 +284,9 @@ int main(void) {
      * cluster token (it used to get 404, so replicas never had the media
      * and unlocked readers routed there saw no video or subtitles). */
     {
-        const char *vpath = "/tmp/flytest_post_lock_clip.mp4";
-        const char *spath = "/tmp/flytest_post_lock_clip.srt";
+        dir_ensure("public/uploads");
+        const char *vpath = "public/uploads/flytest_post_lock_clip.mp4";
+        const char *spath = "public/uploads/flytest_post_lock_clip.srt";
         static const char mp4[] = "\x00\x00\x00\x18" "ftypmp42 fake video bytes";
         static const char srt[] = "1\n00:00:00,000 --> 00:00:01,000\nhi\n";
         FILE *vf = fopen(vpath, "wb");

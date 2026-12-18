@@ -917,24 +917,20 @@ void handler_account_settings_get(cwist_http_request *req, cwist_http_response *
     free(pp);
 }
 
-static const char *profile_ext_from_mime(const char *mime, const char *filename) {
-    if (mime) {
-        if (strcmp(mime, "image/png") == 0) return ".png";
-        if (strcmp(mime, "image/jpeg") == 0) return ".jpg";
-        if (strcmp(mime, "image/gif") == 0) return ".gif";
-        if (strcmp(mime, "image/webp") == 0) return ".webp";
-        if (strcmp(mime, "image/svg+xml") == 0) return ".svg";
-    }
-    const char *dot = filename ? strrchr(filename, '.') : NULL;
-    if (!dot || strlen(dot) > 10) return ".img";
-    for (const char *p = dot + 1; *p; ++p) {
-        if (!isalnum((unsigned char)*p)) return ".img";
-    }
-    return dot;
+static const char *profile_ext_from_mime(const char *mime) {
+    if (!mime) return NULL;
+    if (strcmp(mime, "image/png") == 0) return ".png";
+    if (strcmp(mime, "image/jpeg") == 0) return ".jpg";
+    if (strcmp(mime, "image/gif") == 0) return ".gif";
+    if (strcmp(mime, "image/webp") == 0) return ".webp";
+    return NULL;
 }
 
 static bool persist_profile_pic_upload(form_field_t *f, int target_uid, char **out_url) {
     if (!f || !f->filename || !f->filename[0] || !f->data || !f->data[0] || f->file_size == 0 || !out_url) {
+        return false;
+    }
+    if (!upload_filename_allowed(f->filename) || !path_is_within_dir("public/uploads", f->data)) {
         return false;
     }
 
@@ -943,15 +939,16 @@ static bool persist_profile_pic_upload(form_field_t *f, int target_uid, char **o
     if (mime_type_from_data(f->data, detected_mime, sizeof(detected_mime))) {
         mt = detected_mime;
     }
-    if (!mt || strncmp(mt, "image/", 6) != 0) {
+    const char *ext = profile_ext_from_mime(mt);
+    if (!ext || upload_mime_is_dangerous(mt)) {
         unlink(f->data);
+        f->is_temp_file = false;
         return false;
     }
     if (!dir_ensure("public/profile")) {
         return false;
     }
 
-    const char *ext = profile_ext_from_mime(mt, f->filename);
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         ts.tv_sec = time(NULL);
@@ -967,7 +964,8 @@ static bool persist_profile_pic_upload(form_field_t *f, int target_uid, char **o
 
     char target_path[PATH_MAX];
     int written = snprintf(target_path, sizeof(target_path), "public/profile/%s", stored_name);
-    if (written < 0 || written >= (int)sizeof(target_path)) return false;
+    if (written < 0 || written >= (int)sizeof(target_path) ||
+        !path_is_within_dir("public/profile", target_path)) return false;
 
     if (rename(f->data, target_path) != 0) {
         size_t len = 0;
@@ -978,6 +976,7 @@ static bool persist_profile_pic_upload(form_field_t *f, int target_uid, char **o
         if (!ok) return false;
         unlink(f->data);
     }
+    f->persisted = true;
 
     *out_url = (char *)cwist_alloc(512);
     snprintf(*out_url, 512, "/assets/profile/%s", stored_name);

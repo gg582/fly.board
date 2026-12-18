@@ -12,12 +12,15 @@
 #include <cwist/core/log.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stb_image.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <magic.h>
 
@@ -164,6 +167,8 @@ static void mp_flush(mp_ctx_t *ctx) {
         if (ctx->path[0]) {
             f->data = (char *)cwist_alloc(strlen(ctx->path)+1); strcpy(f->data, ctx->path);
             f->len = strlen(ctx->path);
+            f->is_temp_file = true;
+            f->persisted = false;
         }
         f->file_size = ctx->file_size;
     } else {
@@ -205,21 +210,35 @@ static int mp_hv(multipart_parser *p, const char *at, size_t len) {
         if (fn) {
             fn += 10;
             const char *fne = (const char *)memchr(fn, '\"', len - (size_t)(fn - at));
-            if (fne && (size_t)(fne - fn) < sizeof(ctx->filename)) {
-                memcpy(ctx->filename, fn, (size_t)(fne - fn)); ctx->filename[fne - fn] = '\0';
-                char *safe = sanitize_filename(ctx->filename);
-                if (safe) {
-                    snprintf(ctx->filename, sizeof(ctx->filename), "%s", safe);
-                    cwist_free(safe);
-                } else {
+            if (fne && (size_t)(fne - fn) > 0) {
+                size_t raw_len = (size_t)(fne - fn);
+                ctx->is_file = true;
+                if (raw_len >= sizeof(ctx->filename) || memchr(fn, '\0', raw_len) != NULL) {
                     ctx->filename[0] = '\0';
-                }
-                if (ctx->filename[0]) {
-                    ctx->is_file = true;
-                    dir_ensure("public/uploads");
-                    snprintf(ctx->path, sizeof(ctx->path), "public/uploads/%ld_%s", (long)time(NULL), ctx->filename);
-                    ctx->fp = fopen(ctx->path, "wb");
-                    if (!ctx->fp) ctx->write_error = true;
+                    ctx->write_error = true;
+                } else {
+                    memcpy(ctx->filename, fn, raw_len);
+                    ctx->filename[raw_len] = '\0';
+                    if (!is_safe_filename_segment(ctx->filename)) {
+                        CWIST_LOG_WARN("Multipart upload rejected unsafe filename");
+                        ctx->filename[0] = '\0';
+                        ctx->write_error = true;
+                    } else if (!dir_ensure("public/uploads")) {
+                        ctx->filename[0] = '\0';
+                        ctx->write_error = true;
+                    } else {
+                        int n = snprintf(ctx->path, sizeof(ctx->path), "public/uploads/%ld_%s",
+                                         (long)time(NULL), ctx->filename);
+                        if (n < 0 || (size_t)n >= sizeof(ctx->path) ||
+                            !path_is_within_dir("public/uploads", ctx->path)) {
+                            ctx->path[0] = '\0';
+                            ctx->filename[0] = '\0';
+                            ctx->write_error = true;
+                        } else {
+                            ctx->fp = fopen(ctx->path, "wb");
+                            if (!ctx->fp) ctx->write_error = true;
+                        }
+                    }
                 }
             }
         }
@@ -292,6 +311,10 @@ form_field_t *multipart_parse(const char *body, size_t body_len, const char *bou
 void multipart_free(form_field_t *fields) {
     while (fields) {
         form_field_t *n = fields->next;
+        if (fields->is_temp_file && !fields->persisted && fields->data && fields->data[0] &&
+            path_is_within_dir("public/uploads", fields->data)) {
+            unlink(fields->data);
+        }
         if (fields->name) cwist_free(fields->name);
         if (fields->filename) cwist_free(fields->filename);
         if (fields->content_type) cwist_free(fields->content_type);
@@ -343,31 +366,84 @@ bool mime_type_from_data(const char *file_path, char *out, size_t out_len) {
     magic_close(magic);
     return ok;
 }
+static bool safe_public_path_contained(const char *path) {
+    if (!is_safe_public_path(path)) return false;
+    static const char *const base_dirs[] = {
+        "public/uploads",
+        "public/profile",
+        "public/img",
+        "public/media",
+        "data/tasfa",
+    };
+    for (size_t i = 0; i < sizeof(base_dirs) / sizeof(base_dirs[0]); i++) {
+        size_t len = strlen(base_dirs[i]);
+        if (strncmp(path, base_dirs[i], len) == 0 && path[len] == '/') {
+            return path_is_within_dir(base_dirs[i], path);
+        }
+    }
+    return false;
+}
+
 /* Retrieve width and height of image or video */
 bool get_media_dimensions(const char *src, bool is_video, int *w, int *h) {
     if (!src || !w || !h) return false;
+    if (!safe_public_path_contained(src)) return false;
     if (!is_video) {
         // Image: use stb_image info from file
         if (stbi_info(src, w, h, NULL)) return true;
     } else {
-        // Video: use ffprobe to get dimensions
-        if (!is_safe_public_path(src)) return false;
-        const char *unsafe = ";'\"`|&<>(){}[]$\\\n\r";
-        if (strpbrk(src, unsafe)) return false;
-        char cmd[PATH_MAX + 128];
-        snprintf(cmd, sizeof(cmd),
-                 "ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 '%s'",
-                 src);
-        FILE *p = popen(cmd, "r");
-        if (!p) return false;
+        // Video: invoke ffprobe directly via fork/execvp (never a shell)
+        int pfd[2];
+        if (pipe(pfd) != 0) return false;
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(pfd[0]);
+            close(pfd[1]);
+            return false;
+        }
+        if (pid == 0) {
+            close(pfd[0]);
+            if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(127);
+            close(pfd[1]);
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > STDERR_FILENO) close(devnull);
+            }
+            char *argv[] = {
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=p=0",
+                "--",
+                (char *)src,
+                NULL
+            };
+            execvp("ffprobe", argv);
+            _exit(127);
+        }
+        close(pfd[1]);
+        char buf[64] = {0};
+        size_t total = 0;
+        while (total + 1 < sizeof(buf)) {
+            ssize_t r = read(pfd[0], buf + total, sizeof(buf) - 1 - total);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        close(pfd[0]);
+        buf[total] = '\0';
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
         int vw = 0, vh = 0;
-        if (fscanf(p, "%d,%d", &vw, &vh) == 2) {
+        if (sscanf(buf, "%d,%d", &vw, &vh) == 2 && vw > 0 && vh > 0) {
             *w = vw;
             *h = vh;
-            pclose(p);
             return true;
         }
-        pclose(p);
     }
     return false;
 }
@@ -406,8 +482,21 @@ bool process_file_upload(cwist_db *db, form_field_t *f, int uid, int post_id, in
         snprintf(out->error, sizeof(out->error), "no file");
         return false;
     }
+    if (!path_is_within_dir("public/uploads", f->data)) {
+        snprintf(out->error, sizeof(out->error), "invalid upload path");
+        return false;
+    }
     if (uid <= 0) {
+        unlink(f->data);
+        f->is_temp_file = false;
         snprintf(out->error, sizeof(out->error), "login required");
+        return false;
+    }
+    if (!upload_filename_allowed(f->filename)) {
+        unlink(f->data);
+        f->is_temp_file = false;
+        CWIST_LOG_WARN("Upload rejected by filename policy: %s", f->filename);
+        snprintf(out->error, sizeof(out->error), "file type or filename not allowed");
         return false;
     }
 
@@ -424,20 +513,23 @@ bool process_file_upload(cwist_db *db, form_field_t *f, int uid, int post_id, in
     out->file_size = f->file_size;
     if (g_config.max_upload_size > 0 && (long long)out->file_size > g_config.max_upload_size) {
         if (out->file_path[0]) unlink(out->file_path);
+        f->is_temp_file = false;
         if (original_filename && original_filename != f->filename) cwist_free(original_filename);
         snprintf(out->error, sizeof(out->error), "upload too large");
         return false;
     }
 
     char detected_mime[127] = {0};
+    const char *ext_mime = mime_type(f->filename);
     if (!mime_type_from_data(f->data, detected_mime, sizeof(detected_mime))) {
-        const char *fallback = mime_type(f->filename);
-        strncpy(detected_mime, fallback, sizeof(detected_mime) - 1);
+        strncpy(detected_mime, ext_mime, sizeof(detected_mime) - 1);
     }
     strncpy(out->mime_type, detected_mime, sizeof(out->mime_type) - 1);
 
-    if (!upload_policy_check(detected_mime)) {
+    if (upload_mime_is_dangerous(detected_mime) || upload_mime_is_dangerous(ext_mime) ||
+        !upload_policy_check(detected_mime) || !upload_policy_check(ext_mime)) {
         if (out->file_path[0]) unlink(out->file_path);
+        f->is_temp_file = false;
         if (original_filename && original_filename != f->filename) cwist_free(original_filename);
         CWIST_LOG_WARN("Upload rejected by policy: %s (%s)", detected_mime, f->filename);
         snprintf(out->error, sizeof(out->error), "file type not allowed: %s", detected_mime);
@@ -543,9 +635,14 @@ bool process_file_upload(cwist_db *db, form_field_t *f, int uid, int post_id, in
     }
     if (esc_filename) cwist_free(esc_filename);
     if (fid <= 0) {
+        if (out->file_path[0] && path_is_within_dir("public/uploads", out->file_path)) {
+            unlink(out->file_path);
+            f->is_temp_file = false;
+        }
         snprintf(out->error, sizeof(out->error), "db insert failed");
         return false;
     }
+    f->persisted = true;
     out->file_id = fid;
     out->ok = true;
     return true;
@@ -557,6 +654,179 @@ size_t utf8_truncate_len(const char *str, size_t max_bytes) {
 
 bool is_safe_public_path(const char *path) {
     return fb_is_safe_public_path(path);
+}
+
+bool is_safe_filename_segment(const char *name) {
+    return fb_is_safe_filename_segment(name);
+}
+
+bool path_is_within_dir(const char *base_dir, const char *candidate_path) {
+    if (!base_dir || !base_dir[0] || !candidate_path || !candidate_path[0]) return false;
+
+    size_t clen = 0;
+    for (const unsigned char *p = (const unsigned char *)candidate_path; *p; p++) {
+        if (*p == '\\' || *p < 0x20 || *p == 0x7f) return false;
+        if (*p == '.' && p[1] == '.') return false;
+        if (++clen >= PATH_MAX) return false;
+    }
+    if (candidate_path[clen - 1] == '/') return false;
+
+    char resolved_base[PATH_MAX];
+    if (!realpath(base_dir, resolved_base)) return false;
+    size_t base_len = strlen(resolved_base);
+    while (base_len > 1 && resolved_base[base_len - 1] == '/') {
+        resolved_base[--base_len] = '\0';
+    }
+
+    char resolved_target[PATH_MAX];
+    if (realpath(candidate_path, resolved_target)) {
+        if (base_len == 1 && resolved_base[0] == '/') {
+            return resolved_target[0] == '/' && resolved_target[1] != '\0';
+        }
+        return strncmp(resolved_target, resolved_base, base_len) == 0 &&
+               resolved_target[base_len] == '/' &&
+               resolved_target[base_len + 1] != '\0';
+    }
+
+    if (errno != ENOENT) return false;
+
+    /* Reject dangling symlinks (lstat succeeds even when realpath fails with ENOENT). */
+    struct stat lst;
+    if (lstat(candidate_path, &lst) == 0) return false;
+
+    /* Walk up to the nearest existing ancestor directory, rejecting any
+     * dangling symlink or invalid segment along the non-existent tail. */
+    char probe[PATH_MAX];
+    memcpy(probe, candidate_path, clen + 1);
+    int tail_segments = 0;
+    char resolved_parent[PATH_MAX];
+    bool found_parent = false;
+
+    for (;;) {
+        char *slash = strrchr(probe, '/');
+        const char *seg = slash ? slash + 1 : probe;
+        if (!seg[0] || strcmp(seg, ".") == 0 || strcmp(seg, "..") == 0) return false;
+        tail_segments++;
+
+        if (!slash) {
+            if (!realpath(".", resolved_parent)) return false;
+            found_parent = true;
+            break;
+        }
+        if (slash == probe) {
+            /* Leading '/' with no deeper existing directory -> "/" */
+            if (!realpath("/", resolved_parent)) return false;
+            found_parent = true;
+            break;
+        }
+        *slash = '\0';
+        if (realpath(probe, resolved_parent)) {
+            found_parent = true;
+            break;
+        }
+        if (errno != ENOENT) return false;
+        if (lstat(probe, &lst) == 0) return false; /* dangling symlink ancestor */
+    }
+
+    if (!found_parent || tail_segments <= 0) return false;
+    size_t plen = strlen(resolved_parent);
+    while (plen > 1 && resolved_parent[plen - 1] == '/') {
+        resolved_parent[--plen] = '\0';
+    }
+    if (base_len == 1 && resolved_base[0] == '/') {
+        return resolved_parent[0] == '/';
+    }
+    return strncmp(resolved_parent, resolved_base, base_len) == 0 &&
+           (resolved_parent[base_len] == '\0' || resolved_parent[base_len] == '/');
+}
+
+bool upload_mime_is_dangerous(const char *mime) {
+    if (!mime || !mime[0]) return false;
+    static const char *const blocked_mimes[] = {
+        "text/html",
+        "application/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "text/xml",
+        "application/xml",
+        "text/javascript",
+        "application/javascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "application/ecmascript",
+        "application/x-httpd-php",
+        "application/x-php",
+        "text/x-php",
+        "application/x-sh",
+        "application/x-shellscript",
+        "application/x-bash",
+        "application/x-csh",
+        "application/x-executable",
+        "application/x-elf",
+        "application/x-dosexec",
+        "application/x-msdownload",
+        "application/x-msdos-program",
+        "application/x-bat",
+        "application/x-msi",
+        "application/java-archive",
+        "application/x-shockwave-flash",
+    };
+    for (size_t i = 0; i < sizeof(blocked_mimes) / sizeof(blocked_mimes[0]); i++) {
+        size_t blen = strlen(blocked_mimes[i]);
+        if (strncasecmp(mime, blocked_mimes[i], blen) == 0 &&
+            (mime[blen] == '\0' || mime[blen] == ';')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool upload_filename_allowed(const char *filename) {
+    if (!is_safe_filename_segment(filename)) return false;
+
+    const char *dot = strrchr(filename, '.');
+    /* Reject extensionless files, dotfiles, and trailing-dot names. */
+    if (!dot || dot == filename || dot[1] == '\0') return false;
+
+    /* Extension must be clean ASCII alphanumerics (reject trailing spaces, etc.). */
+    for (const unsigned char *p = (const unsigned char *)(dot + 1); *p; p++) {
+        if (!isalnum(*p)) return false;
+    }
+
+    static const char *const blocked_exts[] = {
+        ".html", ".htm", ".xhtml", ".xht", ".shtml", ".shtm", ".mhtml", ".mht",
+        ".svg", ".svgz",
+        ".xml", ".xsl", ".xslt",
+        ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+        ".php", ".phtml", ".phar", ".php3", ".php4", ".php5", ".php7", ".php8",
+        ".asp", ".aspx", ".jsp", ".jspx", ".cgi", ".pl", ".py", ".rb",
+        ".sh", ".bash", ".zsh", ".csh", ".ksh",
+        ".exe", ".dll", ".com", ".bat", ".cmd", ".msi", ".scr",
+        ".vbs", ".vbe", ".wsf", ".wsh", ".hta", ".ps1",
+        ".jar", ".war", ".swf", ".wasm",
+        ".elf", ".so", ".dylib", ".bin", ".run",
+        ".htaccess", ".htpasswd",
+    };
+    for (size_t i = 0; i < sizeof(blocked_exts) / sizeof(blocked_exts[0]); i++) {
+        if (strcasecmp(dot, blocked_exts[i]) == 0) return false;
+    }
+    return true;
+}
+
+void sanitize_content_disposition_filename(const char *filename, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    if (!filename || !filename[0]) {
+        snprintf(out, out_len, "download");
+        return;
+    }
+    size_t j = 0;
+    for (const unsigned char *p = (const unsigned char *)filename; *p && j + 1 < out_len; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f || c == '\"' || c == '\\' || c == '/' || c == ';') continue;
+        out[j++] = (char)c;
+    }
+    out[j] = '\0';
+    if (j == 0) snprintf(out, out_len, "download");
 }
 
 char *sanitize_filename(const char *filename) {

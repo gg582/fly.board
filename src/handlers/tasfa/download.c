@@ -16,6 +16,11 @@ void handler_file_download_handshake(cwist_http_request *req, cwist_http_respons
     }
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s", json_string(file, "file_path", ""));
+    if (!is_safe_public_path(path) || !path_is_within_dir("public/uploads", path)) {
+        cJSON_Delete(file);
+        send_json_response(res, session_error_json("download not found"), CWIST_HTTP_NOT_FOUND);
+        return;
+    }
     const char *filename = json_string(file, "filename", "download");
     const char *mime = json_string(file, "mime_type", "application/octet-stream");
     const char *thumb_path = json_string(file, "thumb_path", "");
@@ -173,7 +178,7 @@ void handler_file_download_chunk(cwist_http_request *req, cwist_http_response *r
 
     const char *storage_path = json_string(meta, "storage_path", "");
     struct stat st;
-    if (stat(storage_path, &st) != 0 || st.st_size != total_size) {
+    if (!is_safe_public_path(storage_path) || stat(storage_path, &st) != 0 || st.st_size != total_size) {
         cJSON_Delete(meta);
         send_json_response(res, session_error_json("file size consistency check failed"), CWIST_HTTP_INTERNAL_ERROR);
         return;

@@ -455,14 +455,15 @@ const char *llms_level(void)   { return g_robots_config.llms_level[0] ? g_robots
 
 upload_policy_t g_upload_policy;
 
-/* Conservative default: block executables and script interpreters, plus
- * Usenet news (frequently used to smuggle spam binaries).  Everything else,
- * including message/rfc822 (.eml), is allowed. */
+/* Conservative default: block executables, script interpreters, browser-executable
+ * markup/scripts (HTML, SVG, XML, JS), and Usenet news.  Everything else,
+ * including message/rfc822 (.eml), is allowed unless overridden. */
 static const char *const UPLOAD_DEFAULT_DENYLIST =
     "application/x-dosexec, application/x-msdownload, application/x-msdos-program, "
     "application/x-elf, application/x-executable, application/x-sh, application/x-bash, "
     "application/x-csh, application/x-perl, application/x-python, application/x-php, "
-    "message/news";
+    "message/news, text/html, application/html, application/xhtml+xml, image/svg+xml, "
+    "text/xml, application/xml, text/javascript, application/javascript, application/x-javascript";
 
 static void upload_policy_set_defaults(void) {
     memset(&g_upload_policy, 0, sizeof(g_upload_policy));
