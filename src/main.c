@@ -589,17 +589,14 @@ int main(int argc, char **argv) {
     const char *ech_dir = getenv("BLOG_ECH_DIR");
     if (ech_key || ech_dir) {
         cwist_error_t ech = cwist_app_use_ech(app, ech_key, ech_dir);
+        /* Since CWIST 4.5.1 this fails when the TLS library has no ECH,
+         * where it used to succeed doing nothing. ECH is optional: serve
+         * plain HTTPS and HTTP/3 rather than refuse to start. */
         if (ech.errtype != CWIST_ERR_INT16 || ech.error.err_i16 != 0) {
-            FLY_LOG_ERROR("ECH init failed");
-            cleanup_stop();
-            cleanup_join();
-            engine_nats_stop();
-            engine_pool_shutdown();
-            cleanup_close_wake_fd();
-            cwist_app_destroy(app);
-            return 1;
+            CWIST_LOG_WARN("ECH is not available with this TLS library; continuing without it");
+        } else {
+            CWIST_LOG_INFO("ECH initialized");
         }
-        CWIST_LOG_INFO("ECH initialized");
     }
 
     /* Daily ACME renewal watchdog; no-op unless FLY_CERT_RENEWAL=true. */
