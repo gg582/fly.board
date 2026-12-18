@@ -169,7 +169,13 @@ static bool ensure_compressed_cache(const char *src_path, const char *encoding, 
 
     struct stat st_src, st_cache;
     if (stat(src_path, &st_src) != 0 || !S_ISREG(st_src.st_mode)) return false;
-    if (stat(out_path, &st_cache) == 0 && S_ISREG(st_cache.st_mode) && st_cache.st_mtime >= st_src.st_mtime) {
+    /* A cache entry carries the exact mtime of the source it was made from.
+     * "Not older than the source" is not enough: git writes the entries that
+     * are tracked in the repository at checkout time, so an old one looked
+     * newer than its source and was served forever. */
+    if (stat(out_path, &st_cache) == 0 && S_ISREG(st_cache.st_mode) &&
+        st_cache.st_mtim.tv_sec == st_src.st_mtim.tv_sec &&
+        st_cache.st_mtim.tv_nsec == st_src.st_mtim.tv_nsec) {
         return true;
     }
 
@@ -194,10 +200,8 @@ static bool ensure_compressed_cache(const char *src_path, const char *encoding, 
     if (!ok) return false;
 
     struct timespec times[2];
-    times[0].tv_sec = st_src.st_atime;
-    times[0].tv_nsec = 0;
-    times[1].tv_sec = st_src.st_mtime;
-    times[1].tv_nsec = 0;
+    times[0] = st_src.st_atim;
+    times[1] = st_src.st_mtim;
     utimensat(AT_FDCWD, out_path, times, 0);
 
     return true;
