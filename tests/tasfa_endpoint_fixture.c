@@ -95,6 +95,15 @@ static void add_keepalive_headers(cwist_http_response *r) { (void)r; }
 static const char *cwist_query_map_get(const char *q, const char *key) {
     return strcmp(key, "session_id") == 0 ? q : NULL;
 }
+#define TASFA_DOWNLOAD_DIR "data/tasfa/downloads"
+__attribute__((unused)) static bool is_safe_segment(const char *s) {
+    return s && s[0] != '\0' && strchr(s, '/') == NULL && strchr(s, '\\') == NULL &&
+           strstr(s, "..") == NULL;
+}
+__attribute__((unused)) static bool path_is_within_dir(const char *base_dir, const char *candidate) {
+    (void)base_dir; (void)candidate;
+    return false; /* no HTP file in this adapter */
+}
 static void download_session_dir(char *p, size_t n, const char *id) {
     (void)id; snprintf(p, n, "/dev/null"); /* no HTP file in this adapter */
 }
